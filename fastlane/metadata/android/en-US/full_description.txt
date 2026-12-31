@@ -1,0 +1,12 @@
+Prism is a free, open-source, zero-tracker Android app that splits any video link into the exact media format you need:
+
+- MP4 Video: Save video streams directly to your device.
+- MP3 Audio: Extract clean audio tracks for offline playback.
+- HD Thumbnails: Download high-resolution cover art and video thumbnails.
+- 2-Layer Free Transcripts: Retrieve captions and transcripts without paid accounts or cloud middlemen.
+
+Built for F-Droid and privacy-first users:
+- 100% on-device processing.
+- Zero trackers, zero ads, zero telemetry.
+- No Google Mobile Services (GMS) or proprietary SDKs.
+- Licensed under the GNU General Public License v3.0 (GPL-3.0).
