@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import io.github.tosifbuilds.prism.model.HistoryEntry
 import io.github.tosifbuilds.prism.model.SavedFormat
 import io.github.tosifbuilds.prism.model.SavedItem
 import kotlinx.coroutines.flow.Flow
@@ -22,7 +23,8 @@ data class StoredSettings(
     val useSessionCookies: Boolean = true,
     val customDownloadTreeUri: String? = null,
     val customDownloadFolderLabel: String = "/Downloads/Prism",
-    val savedItems: List<SavedItem> = emptyList()
+    val savedItems: List<SavedItem> = emptyList(),
+    val historyEntries: List<HistoryEntry> = emptyList()
 )
 
 class PrismPreferences(private val context: Context) {
@@ -34,6 +36,9 @@ class PrismPreferences(private val context: Context) {
         val customLabel = prefs[KEY_CUSTOM_DOWNLOAD_LABEL]
             ?.takeIf { it.isNotBlank() && customUri != null }
             ?: "/Downloads/Prism"
+        val now = System.currentTimeMillis()
+        val activeHistory = deserializeHistory(prefs[KEY_HISTORY_JSON].orEmpty())
+            .filterNot { it.isExpired(now) }
 
         StoredSettings(
             isDarkTheme = prefs[KEY_DARK_THEME] ?: true,
@@ -41,7 +46,8 @@ class PrismPreferences(private val context: Context) {
             useSessionCookies = prefs[KEY_USE_COOKIES] ?: true,
             customDownloadTreeUri = customUri,
             customDownloadFolderLabel = customLabel,
-            savedItems = deserializeSavedItems(prefs[KEY_SAVED_ITEMS_JSON].orEmpty())
+            savedItems = deserializeSavedItems(prefs[KEY_SAVED_ITEMS_JSON].orEmpty()),
+            historyEntries = activeHistory
         )
     }
 
@@ -84,6 +90,85 @@ class PrismPreferences(private val context: Context) {
                 .filterNot { it.id == itemId }
             prefs[KEY_SAVED_ITEMS_JSON] = serializeSavedItems(current)
         }
+    }
+
+    suspend fun upsertHistoryEntry(entry: HistoryEntry) {
+        val now = System.currentTimeMillis()
+        appContext.prismDataStore.edit { prefs ->
+            val current = deserializeHistory(prefs[KEY_HISTORY_JSON].orEmpty())
+                .filterNot { it.isExpired(now) }
+                .toMutableList()
+            val normalizedUrl = entry.url.trim()
+            val existing = current.firstOrNull { it.url.trim() == normalizedUrl }
+            current.removeAll { it.url.trim() == normalizedUrl }
+
+            val merged = HistoryEntry(
+                url = normalizedUrl,
+                title = entry.title.takeIf { it.isNotBlank() && it != normalizedUrl }
+                    ?: existing?.title
+                    ?: normalizedUrl,
+                thumbnailUrl = entry.thumbnailUrl?.takeIf { it.isNotBlank() } ?: existing?.thumbnailUrl,
+                platformName = entry.platformName.ifBlank { existing?.platformName ?: "Prism" },
+                createdAtEpochMs = now
+            )
+            current.add(0, merged)
+            prefs[KEY_HISTORY_JSON] = serializeHistory(current.take(100))
+        }
+    }
+
+    suspend fun purgeExpiredHistory() {
+        val now = System.currentTimeMillis()
+        appContext.prismDataStore.edit { prefs ->
+            val existing = deserializeHistory(prefs[KEY_HISTORY_JSON].orEmpty())
+            val pruned = existing.filterNot { it.isExpired(now) }
+            if (pruned.size != existing.size) {
+                prefs[KEY_HISTORY_JSON] = serializeHistory(pruned)
+            }
+        }
+    }
+
+    suspend fun clearAllHistory() {
+        appContext.prismDataStore.edit { prefs ->
+            prefs.remove(KEY_HISTORY_JSON)
+        }
+    }
+
+    private fun serializeHistory(items: List<HistoryEntry>): String {
+        val arr = JSONArray()
+        for (item in items) {
+            val obj = JSONObject().apply {
+                put("url", item.url)
+                put("title", item.title)
+                put("thumbnailUrl", item.thumbnailUrl.orEmpty())
+                put("platformName", item.platformName)
+                put("createdAtEpochMs", item.createdAtEpochMs)
+            }
+            arr.put(obj)
+        }
+        return arr.toString()
+    }
+
+    private fun deserializeHistory(rawJson: String): List<HistoryEntry> {
+        if (rawJson.isBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(rawJson)
+            val list = ArrayList<HistoryEntry>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val url = obj.optString("url").trim()
+                if (url.isBlank()) continue
+                list.add(
+                    HistoryEntry(
+                        url = url,
+                        title = obj.optString("title").ifBlank { url },
+                        thumbnailUrl = obj.optString("thumbnailUrl").takeIf { it.isNotBlank() },
+                        platformName = obj.optString("platformName", "Prism"),
+                        createdAtEpochMs = obj.optLong("createdAtEpochMs", System.currentTimeMillis())
+                    )
+                )
+            }
+            list
+        }.getOrDefault(emptyList())
     }
 
     private fun serializeSavedItems(items: List<SavedItem>): String {
@@ -149,5 +234,6 @@ class PrismPreferences(private val context: Context) {
         private val KEY_CUSTOM_DOWNLOAD_URI = stringPreferencesKey("custom_download_tree_uri")
         private val KEY_CUSTOM_DOWNLOAD_LABEL = stringPreferencesKey("custom_download_folder_label")
         private val KEY_SAVED_ITEMS_JSON = stringPreferencesKey("saved_items_json")
+        private val KEY_HISTORY_JSON = stringPreferencesKey("history_entries_json")
     }
 }

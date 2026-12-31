@@ -1,5 +1,8 @@
 package io.github.tosifbuilds.prism.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.RepeatMode
@@ -42,15 +45,21 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.ArrowForward
+import androidx.compose.material.icons.automirrored.outlined.ArrowForward
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.AudioFile
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.LightMode
@@ -59,6 +68,7 @@ import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.VideoFile
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -78,6 +88,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -105,41 +116,67 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import io.github.tosifbuilds.prism.R
 import io.github.tosifbuilds.prism.model.AudioBitrateOption
+import io.github.tosifbuilds.prism.model.CardDownloadState
 import io.github.tosifbuilds.prism.model.MediaMetadata
 import io.github.tosifbuilds.prism.model.MediaTab
+import io.github.tosifbuilds.prism.model.TranscriptCue
 import io.github.tosifbuilds.prism.model.VideoQualityOption
+import io.github.tosifbuilds.prism.ui.LinkCardState
+import io.github.tosifbuilds.prism.ui.LocalTranscriptState
 import io.github.tosifbuilds.prism.ui.PrismUiState
 import io.github.tosifbuilds.prism.ui.PrismViewModel
 import io.github.tosifbuilds.prism.ui.components.GlassCard
 import io.github.tosifbuilds.prism.ui.theme.LocalPrismGlass
+import io.github.tosifbuilds.prism.ui.theme.MintSignal
 
 @Composable
 fun PrismWorkspaceScreen(
     uiState: PrismUiState,
     onToggleTheme: () -> Unit,
-    onUrlChanged: (String, Boolean) -> Unit,
-    onClearUrl: () -> Unit,
-    onSubmitUrl: () -> Unit,
-    onSelectMediaTab: (MediaTab) -> Unit,
-    onSelectVideoQuality: (VideoQualityOption) -> Unit,
-    onToggleIncludeAudio: (Boolean) -> Unit,
-    onSelectAudioBitrate: (AudioBitrateOption) -> Unit,
-    onToggleEmbedCover: (Boolean) -> Unit,
-    onDownloadClick: () -> Unit,
-    onCancelClick: () -> Unit,
-    onOpenCookieConnect: () -> Unit,
-    onSelectSubtitleLanguage: (String) -> Unit,
-    onTranscriptSearchChanged: (String) -> Unit,
-    onToggleTimestamps: () -> Unit,
-    onCopyTranscript: (String) -> Unit,
-    onSaveTxt: () -> Unit,
-    onSaveSrt: () -> Unit,
-    onGenerateOfflineTranscript: () -> Unit,
+    onOpenHistory: () -> Unit,
+    onAddAnotherLink: () -> Unit,
+    onFocusCard: (String, Boolean) -> Unit,
+    onCardUrlChanged: (String, String, Boolean) -> Unit,
+    onCardRemoveOrClear: (String) -> Unit,
+    onCardSubmitUrl: (String) -> Unit,
+    onCardCancelFetch: (String) -> Unit,
+    onCardSelectMediaTab: (String, MediaTab) -> Unit,
+    onCardSelectVideoQuality: (String, VideoQualityOption) -> Unit,
+    onCardToggleIncludeAudio: (String, Boolean) -> Unit,
+    onCardSelectAudioBitrate: (String, AudioBitrateOption) -> Unit,
+    onCardToggleEmbedCover: (String, Boolean) -> Unit,
+    onCardDownloadClick: (String) -> Unit,
+    onCardCancelDownload: (String) -> Unit,
+    onOpenCookieConnect: (String) -> Unit,
+    onCardSelectSubtitleLanguage: (String, String) -> Unit,
+    onCardTranscriptSearchChanged: (String, String) -> Unit,
+    onCardToggleTimestamps: (String) -> Unit,
+    onCardSaveTxt: (String) -> Unit,
+    onCardSaveSrt: (String) -> Unit,
+    onCardGenerateOfflineTranscript: (String) -> Unit,
+    onCardCancelTranscript: (String) -> Unit,
+    onOpenCoverLightbox: (MediaMetadata, String) -> Unit,
+    onLocalMediaPicked: (Uri) -> Unit,
+    onCancelLocalTranscript: () -> Unit,
+    onDismissLocalTranscript: () -> Unit,
+    onLocalTranscriptSearchChanged: (String) -> Unit,
+    onLocalToggleTimestamps: () -> Unit,
+    onLocalSaveTxt: () -> Unit,
+    onLocalSaveSrt: () -> Unit,
+    onToast: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val glass = LocalPrismGlass.current
     val clipboardManager = LocalClipboardManager.current
     val focusManager = LocalFocusManager.current
+
+    val localMediaPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { pickedUri: Uri? ->
+        if (pickedUri != null) {
+            onLocalMediaPicked(pickedUri)
+        }
+    }
 
     val animatedPrimary by animateColorAsState(
         targetValue = uiState.primaryAccent,
@@ -152,284 +189,345 @@ fun PrismWorkspaceScreen(
         label = "workspaceSecondary"
     )
 
+    val activeCard = uiState.activeCard
+    val headerPlatform = if (activeCard.urlInput.isBlank()) {
+        "Ready for any link"
+    } else {
+        activeCard.platformBrand.name
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
             .statusBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 18.dp)
-            .padding(top = 14.dp, bottom = 112.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+            .padding(top = 14.dp, bottom = 116.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 1. Compact Frosted Glass Header Row
+        // 1. Compact Frosted Glass Header Row with History + Theme Toggle
         PrismTopHeader(
-            platformName = if (uiState.urlInput.isBlank()) "Ready for any link" else uiState.platformBrand.name,
-            hasActivePlatform = uiState.urlInput.isNotBlank(),
+            platformName = headerPlatform,
+            hasActivePlatform = activeCard.urlInput.isNotBlank(),
             isDarkTheme = uiState.isDarkTheme,
+            historyCount = uiState.historyEntries.size,
             primaryAccent = animatedPrimary,
+            onOpenHistory = onOpenHistory,
             onToggleTheme = onToggleTheme
         )
 
-        // 2. Link Input Frosted Glass Card
+        // 2. Multi-Link Dynamic Input Glass Card (up to 6 active links)
         GlassCard(
             accentHighlight = animatedPrimary,
-            contentPadding = PaddingValues(18.dp)
+            contentPadding = PaddingValues(16.dp)
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                OutlinedTextField(
-                    value = uiState.urlInput,
-                    onValueChange = { onUrlChanged(it, false) },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    shape = RoundedCornerShape(20.dp),
-                    placeholder = {
-                        Text(
-                            text = "Paste any video or story link...",
-                            color = glass.textSecondary.copy(alpha = 0.8f),
-                            style = MaterialTheme.typography.bodyLarge
-                        )
-                    },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Outlined.Link,
-                            contentDescription = null,
-                            tint = animatedPrimary
-                        )
-                    },
-                    trailingIcon = {
-                        if (uiState.urlInput.isBlank()) {
-                            Surface(
-                                shape = CircleShape,
-                                color = animatedPrimary.copy(alpha = if (glass.isDark) 0.22f else 0.14f),
-                                border = BorderStroke(1.dp, animatedPrimary.copy(alpha = 0.42f)),
-                                modifier = Modifier
-                                    .padding(end = 6.dp)
-                                    .clickable {
-                                        val clip = clipboardManager.getText()?.text?.trim().orEmpty()
-                                        if (clip.isNotEmpty()) {
-                                            onUrlChanged(clip, true)
-                                            focusManager.clearFocus()
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                uiState.cards.forEachIndexed { idx, card ->
+                    val cardAccent by animateColorAsState(
+                        targetValue = card.primaryAccent,
+                        animationSpec = tween(550),
+                        label = "inputAccent_$idx"
+                    )
+                    val cardSecondary by animateColorAsState(
+                        targetValue = card.secondaryAccent,
+                        animationSpec = tween(550),
+                        label = "inputSec_$idx"
+                    )
+
+                    OutlinedTextField(
+                        value = card.urlInput,
+                        onValueChange = { onCardUrlChanged(card.id, it, false) },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        shape = RoundedCornerShape(18.dp),
+                        placeholder = {
+                            Text(
+                                text = if (idx == 0) {
+                                    "Paste any video or story link..."
+                                } else {
+                                    "Add another link..."
+                                },
+                                color = glass.textSecondary.copy(alpha = 0.8f),
+                                style = MaterialTheme.typography.bodyLarge
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Outlined.Link,
+                                contentDescription = null,
+                                tint = cardAccent
+                            )
+                        },
+                        trailingIcon = {
+                            if (card.urlInput.isBlank()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(end = 6.dp)
+                                ) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = cardAccent.copy(alpha = if (glass.isDark) 0.22f else 0.14f),
+                                        border = BorderStroke(1.dp, cardAccent.copy(alpha = 0.42f)),
+                                        modifier = Modifier.clickable {
+                                            val clip = clipboardManager.getText()?.text?.trim().orEmpty()
+                                            if (clip.isNotEmpty()) {
+                                                onCardUrlChanged(card.id, clip, true)
+                                                focusManager.clearFocus()
+                                            }
+                                        }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.ContentPaste,
+                                                contentDescription = "Paste",
+                                                tint = cardAccent,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                            Text(
+                                                text = "Paste",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = glass.textPrimary
+                                            )
                                         }
                                     }
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.ContentPaste,
-                                        contentDescription = "Paste",
-                                        tint = animatedPrimary,
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                    Text(
-                                        text = "Paste",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = glass.textPrimary
-                                    )
-                                }
-                            }
-                        } else {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(end = 4.dp)
-                            ) {
-                                IconButton(
-                                    onClick = onClearUrl,
-                                    modifier = Modifier.size(34.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Close,
-                                        contentDescription = "Clear",
-                                        tint = glass.textSecondary,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .size(34.dp)
-                                        .clip(CircleShape)
-                                        .background(
-                                            Brush.linearGradient(
-                                                listOf(animatedPrimary, animatedSecondary)
+                                    if (uiState.cards.size > 1) {
+                                        IconButton(
+                                            onClick = { onCardRemoveOrClear(card.id) },
+                                            modifier = Modifier.size(30.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.Close,
+                                                contentDescription = "Remove",
+                                                tint = glass.textSecondary,
+                                                modifier = Modifier.size(16.dp)
                                             )
-                                        )
-                                        .clickable {
-                                            focusManager.clearFocus()
-                                            onSubmitUrl()
-                                        },
-                                    contentAlignment = Alignment.Center
+                                        }
+                                    }
+                                }
+                            } else {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(end = 4.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.ArrowForward,
-                                        contentDescription = "Fetch",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(17.dp)
-                                    )
+                                    IconButton(
+                                        onClick = { onCardRemoveOrClear(card.id) },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Close,
+                                            contentDescription = "Clear",
+                                            tint = glass.textSecondary,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .size(32.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                Brush.linearGradient(listOf(cardAccent, cardSecondary))
+                                            )
+                                            .clickable {
+                                                focusManager.clearFocus()
+                                                onCardSubmitUrl(card.id)
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Outlined.ArrowForward,
+                                            contentDescription = "Fetch",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
                                 }
                             }
-                        }
-                    },
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Uri,
-                        imeAction = ImeAction.Go
-                    ),
-                    keyboardActions = KeyboardActions(
-                        onGo = {
-                            focusManager.clearFocus()
-                            onSubmitUrl()
-                        }
-                    ),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedContainerColor = glass.innerFill,
-                        unfocusedContainerColor = glass.innerFill.copy(alpha = 0.55f),
-                        focusedBorderColor = animatedPrimary,
-                        unfocusedBorderColor = glass.subtleDivider,
-                        focusedTextColor = glass.textPrimary,
-                        unfocusedTextColor = glass.textPrimary,
-                        cursorColor = animatedSecondary
+                        },
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Uri,
+                            imeAction = ImeAction.Go
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onGo = {
+                                focusManager.clearFocus()
+                                onCardSubmitUrl(card.id)
+                            }
+                        ),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = glass.innerFill,
+                            unfocusedContainerColor = glass.innerFill.copy(alpha = 0.55f),
+                            focusedBorderColor = cardAccent,
+                            unfocusedBorderColor = glass.subtleDivider,
+                            focusedTextColor = glass.textPrimary,
+                            unfocusedTextColor = glass.textPrimary,
+                            cursorColor = cardSecondary
+                        )
                     )
-                )
-
-                // Fetching bar when no Stage-1 instant preview is shown yet
-                AnimatedVisibility(
-                    visible = uiState.isFetchingMetadata && uiState.metadata == null,
-                    enter = fadeIn() + expandVertically(),
-                    exit = fadeOut() + shrinkVertically()
-                ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        LinearProgressIndicator(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(4.dp)
-                                .clip(CircleShape),
-                            color = animatedPrimary,
-                            trackColor = glass.subtleDivider
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Reading ${uiState.platformBrand.name} link...",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = glass.textSecondary
-                            )
-                            Text(
-                                text = "Cancel",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = animatedPrimary,
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .clickable(onClick = onCancelClick)
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
                 }
 
-                // Friendly Error Banner
+                // Clean "+ Add another link" button appears smoothly once a valid URL is entered (up to 6)
                 AnimatedVisibility(
-                    visible = uiState.errorMessage != null && !uiState.isFetchingMetadata,
+                    visible = uiState.canAddAnotherLink,
                     enter = fadeIn() + expandVertically(),
                     exit = fadeOut() + shrinkVertically()
                 ) {
                     Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = Color(0xFFEF4444).copy(alpha = if (glass.isDark) 0.16f else 0.10f),
-                        border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.35f))
-                    ) {
-                        Text(
-                            text = uiState.errorMessage.orEmpty(),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (glass.isDark) Color(0xFFFCA5A5) else Color(0xFFB91C1C),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 10.dp)
-                        )
-                    }
-                }
-
-                // Subtle Cookie Bar (only for Stories / private links / auth errors)
-                AnimatedVisibility(
-                    visible = uiState.shouldShowCookieBar,
-                    enter = fadeIn() + expandVertically(),
-                    exit = fadeOut() + shrinkVertically()
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = glass.innerFill,
-                        border = BorderStroke(1.dp, animatedPrimary.copy(alpha = 0.35f))
+                        shape = CircleShape,
+                        color = animatedPrimary.copy(alpha = if (glass.isDark) 0.16f else 0.10f),
+                        border = BorderStroke(1.dp, animatedPrimary.copy(alpha = 0.35f)),
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable(onClick = onAddAnotherLink)
                     ) {
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.LockOpen,
-                                    contentDescription = null,
-                                    tint = animatedPrimary,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Text(
-                                    text = "Story or private link? Sign in to unlock.",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = glass.textPrimary
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Surface(
-                                shape = CircleShape,
-                                color = animatedPrimary,
-                                modifier = Modifier.clickable(onClick = onOpenCookieConnect)
-                            ) {
-                                Text(
-                                    text = "Connect",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = Color.White,
-                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
-                                )
-                            }
+                            Icon(
+                                imageVector = Icons.Outlined.Add,
+                                contentDescription = null,
+                                tint = animatedPrimary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "Add another link",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = glass.textPrimary
+                            )
                         }
                     }
                 }
             }
         }
 
-        // 3. Live Media Card (Stage-1 preview OR Stage-2 full) OR Clean Idle Hero Card
-        val meta = uiState.metadata
-        if (meta != null) {
-            LiveMediaWorkspaceCard(
-                metadata = meta,
-                uiState = uiState,
+        // 3. Clean Action Row: Transcribe Local Video pill + Queue status badge (when >0 queued/active)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = glass.cardFillTop,
+                border = BorderStroke(1.dp, glass.specularTopEdge),
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable {
+                        localMediaPicker.launch(arrayOf("video/*", "audio/*"))
+                    }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.VideoFile,
+                        contentDescription = null,
+                        tint = animatedPrimary,
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Text(
+                        text = "Transcribe Local Video",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = glass.textPrimary
+                    )
+                }
+            }
+
+            if (uiState.activeDownloadCount > 0 || uiState.queuedDownloadCount > 0) {
+                Surface(
+                    shape = CircleShape,
+                    color = animatedPrimary.copy(alpha = if (glass.isDark) 0.22f else 0.14f),
+                    border = BorderStroke(1.dp, animatedPrimary.copy(alpha = 0.4f))
+                ) {
+                    val label = if (uiState.queuedDownloadCount > 0) {
+                        "${uiState.activeDownloadCount} active • ${uiState.queuedDownloadCount} queued"
+                    } else {
+                        "${uiState.activeDownloadCount} downloading"
+                    }
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = animatedPrimary,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+            }
+        }
+
+        // 4. Local Video/Audio Offline Transcript Card
+        AnimatedVisibility(
+            visible = uiState.localTranscript.isVisible,
+            enter = fadeIn() + expandVertically(),
+            exit = fadeOut() + shrinkVertically()
+        ) {
+            LocalTranscriptGlassCard(
+                localState = uiState.localTranscript,
                 primaryAccent = animatedPrimary,
                 secondaryAccent = animatedSecondary,
-                onSelectMediaTab = onSelectMediaTab,
-                onSelectVideoQuality = onSelectVideoQuality,
-                onToggleIncludeAudio = onToggleIncludeAudio,
-                onSelectAudioBitrate = onSelectAudioBitrate,
-                onToggleEmbedCover = onToggleEmbedCover,
-                onDownloadClick = onDownloadClick,
-                onCancelClick = onCancelClick,
-                onSelectSubtitleLanguage = onSelectSubtitleLanguage,
-                onTranscriptSearchChanged = onTranscriptSearchChanged,
-                onToggleTimestamps = onToggleTimestamps,
-                onCopyTranscript = onCopyTranscript,
-                onSaveTxt = onSaveTxt,
-                onSaveSrt = onSaveSrt,
-                onGenerateOfflineTranscript = onGenerateOfflineTranscript
+                onCancel = onCancelLocalTranscript,
+                onDismiss = onDismissLocalTranscript,
+                onSearchChanged = onLocalTranscriptSearchChanged,
+                onToggleTimestamps = onLocalToggleTimestamps,
+                onCopy = onToast,
+                onSaveTxt = onLocalSaveTxt,
+                onSaveSrt = onLocalSaveSrt
             )
-        } else if (!uiState.isFetchingMetadata) {
+        }
+
+        // 5. Render each active link as its own collapsible/expandable frosted-glass card
+        val anyCardActive = uiState.cards.any {
+            it.metadata != null || it.isFetchingMetadata || it.errorMessage != null ||
+                (it.shouldShowCookieBar && (!uiState.hasSavedCookies || !uiState.useSessionCookies))
+        }
+
+        if (anyCardActive) {
+            uiState.cards.forEach { card ->
+                val needsCardDisplay = card.metadata != null ||
+                    card.isFetchingMetadata ||
+                    card.errorMessage != null ||
+                    (card.shouldShowCookieBar && (!uiState.hasSavedCookies || !uiState.useSessionCookies))
+
+                if (needsCardDisplay) {
+                    LinkMediaGlassCard(
+                        card = card,
+                        isActiveFocused = card.id == uiState.activeCardId,
+                        hasSavedCookies = uiState.hasSavedCookies,
+                        useSessionCookies = uiState.useSessionCookies,
+                        isOfflineModelReady = uiState.isOfflineModelReady,
+                        onFocusToggleExpand = { onFocusCard(card.id, true) },
+                        onFocus = { onFocusCard(card.id, false) },
+                        onCancelFetch = { onCardCancelFetch(card.id) },
+                        onOpenCookieConnect = { onOpenCookieConnect(card.platformBrand.loginUrl) },
+                        onSelectMediaTab = { tab -> onCardSelectMediaTab(card.id, tab) },
+                        onSelectVideoQuality = { q -> onCardSelectVideoQuality(card.id, q) },
+                        onToggleIncludeAudio = { v -> onCardToggleIncludeAudio(card.id, v) },
+                        onSelectAudioBitrate = { b -> onCardSelectAudioBitrate(card.id, b) },
+                        onToggleEmbedCover = { v -> onCardToggleEmbedCover(card.id, v) },
+                        onDownloadClick = { onCardDownloadClick(card.id) },
+                        onCancelDownload = { onCardCancelDownload(card.id) },
+                        onSelectSubtitleLanguage = { code -> onCardSelectSubtitleLanguage(card.id, code) },
+                        onTranscriptSearchChanged = { q -> onCardTranscriptSearchChanged(card.id, q) },
+                        onToggleTimestamps = { onCardToggleTimestamps(card.id) },
+                        onCopyTranscript = onToast,
+                        onSaveTxt = { onCardSaveTxt(card.id) },
+                        onSaveSrt = { onCardSaveSrt(card.id) },
+                        onGenerateOfflineTranscript = { onCardGenerateOfflineTranscript(card.id) },
+                        onCancelTranscript = { onCardCancelTranscript(card.id) },
+                        onOpenCoverLightbox = onOpenCoverLightbox
+                    )
+                }
+            }
+        } else if (!uiState.localTranscript.isVisible) {
             IdleHeroCard(
                 primaryAccent = animatedPrimary,
                 secondaryAccent = animatedSecondary
@@ -443,7 +541,9 @@ private fun PrismTopHeader(
     platformName: String,
     hasActivePlatform: Boolean,
     isDarkTheme: Boolean,
+    historyCount: Int,
     primaryAccent: Color,
+    onOpenHistory: () -> Unit,
     onToggleTheme: () -> Unit
 ) {
     val glass = LocalPrismGlass.current
@@ -456,12 +556,13 @@ private fun PrismTopHeader(
         Surface(
             shape = CircleShape,
             color = glass.cardFillTop,
-            border = BorderStroke(1.dp, glass.specularTopEdge)
+            border = BorderStroke(1.dp, glass.specularTopEdge),
+            modifier = Modifier.weight(1f, fill = false)
         ) {
             Row(
                 modifier = Modifier.padding(start = 6.dp, end = 14.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(9.dp)
             ) {
                 Image(
                     painter = painterResource(id = R.drawable.prism_launcher_icon),
@@ -494,22 +595,57 @@ private fun PrismTopHeader(
             }
         }
 
-        Surface(
-            shape = CircleShape,
-            color = glass.cardFillTop,
-            border = BorderStroke(1.dp, glass.specularTopEdge),
-            modifier = Modifier
-                .size(44.dp)
-                .clip(CircleShape)
-                .clickable(onClick = onToggleTheme)
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = if (isDarkTheme) Icons.Outlined.LightMode else Icons.Outlined.DarkMode,
-                    contentDescription = "Toggle theme",
-                    tint = glass.textPrimary,
-                    modifier = Modifier.size(20.dp)
-                )
+        Spacer(modifier = Modifier.width(8.dp))
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            // History Drawer Clock Icon Button
+            Surface(
+                shape = CircleShape,
+                color = glass.cardFillTop,
+                border = BorderStroke(1.dp, glass.specularTopEdge),
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onOpenHistory)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Outlined.History,
+                        contentDescription = "History",
+                        tint = glass.textPrimary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    if (historyCount > 0) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(top = 9.dp, end = 9.dp)
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(primaryAccent)
+                        )
+                    }
+                }
+            }
+
+            // Sun / Moon Theme Toggle
+            Surface(
+                shape = CircleShape,
+                color = glass.cardFillTop,
+                border = BorderStroke(1.dp, glass.specularTopEdge),
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onToggleTheme)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = if (isDarkTheme) Icons.Outlined.LightMode else Icons.Outlined.DarkMode,
+                        contentDescription = "Toggle theme",
+                        tint = glass.textPrimary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
             }
         }
     }
@@ -537,8 +673,8 @@ private fun IdleHeroCard(
                 contentDescription = "Prism",
                 contentScale = ContentScale.Fit,
                 modifier = Modifier
-                    .height(148.dp)
-                    .fillMaxWidth(0.66f)
+                    .height(144.dp)
+                    .fillMaxWidth(0.64f)
             )
 
             Text(
@@ -549,7 +685,7 @@ private fun IdleHeroCard(
             )
 
             Text(
-                text = "Paste or share from any app to save crisp video, clean audio, transcripts, or HD covers.",
+                text = "Paste multiple links or pick a local video to save MP4, MP3, transcripts, or HD covers.",
                 style = MaterialTheme.typography.bodyLarge,
                 color = glass.textSecondary,
                 textAlign = TextAlign.Center
@@ -604,363 +740,527 @@ private fun IdleCapabilityPill(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun LiveMediaWorkspaceCard(
-    metadata: MediaMetadata,
-    uiState: PrismUiState,
-    primaryAccent: Color,
-    secondaryAccent: Color,
+private fun LinkMediaGlassCard(
+    card: LinkCardState,
+    isActiveFocused: Boolean,
+    hasSavedCookies: Boolean,
+    useSessionCookies: Boolean,
+    isOfflineModelReady: Boolean,
+    onFocusToggleExpand: () -> Unit,
+    onFocus: () -> Unit,
+    onCancelFetch: () -> Unit,
+    onOpenCookieConnect: () -> Unit,
     onSelectMediaTab: (MediaTab) -> Unit,
     onSelectVideoQuality: (VideoQualityOption) -> Unit,
     onToggleIncludeAudio: (Boolean) -> Unit,
     onSelectAudioBitrate: (AudioBitrateOption) -> Unit,
     onToggleEmbedCover: (Boolean) -> Unit,
     onDownloadClick: () -> Unit,
-    onCancelClick: () -> Unit,
+    onCancelDownload: () -> Unit,
     onSelectSubtitleLanguage: (String) -> Unit,
     onTranscriptSearchChanged: (String) -> Unit,
     onToggleTimestamps: () -> Unit,
     onCopyTranscript: (String) -> Unit,
     onSaveTxt: () -> Unit,
     onSaveSrt: () -> Unit,
-    onGenerateOfflineTranscript: () -> Unit
+    onGenerateOfflineTranscript: () -> Unit,
+    onCancelTranscript: () -> Unit,
+    onOpenCoverLightbox: (MediaMetadata, String) -> Unit
 ) {
     val glass = LocalPrismGlass.current
+    val primaryAccent by animateColorAsState(
+        targetValue = card.primaryAccent,
+        animationSpec = tween(600),
+        label = "cardPrimary_${card.id}"
+    )
+    val secondaryAccent by animateColorAsState(
+        targetValue = card.secondaryAccent,
+        animationSpec = tween(600),
+        label = "cardSecondary_${card.id}"
+    )
+
+    val showCookieBar = card.shouldShowCookieBar && (!hasSavedCookies || !useSessionCookies)
+    val meta = card.metadata
 
     GlassCard(
-        accentHighlight = primaryAccent,
-        contentPadding = PaddingValues(18.dp)
+        accentHighlight = if (isActiveFocused) primaryAccent else primaryAccent.copy(alpha = 0.45f),
+        contentPadding = PaddingValues(16.dp)
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            // Instant HD Thumbnail Preview Header
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(16f / 9f)
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(glass.innerFill)
-            ) {
-                if (!metadata.thumbnailUrl.isNullOrBlank()) {
-                    AsyncImage(
-                        model = metadata.thumbnailUrl,
-                        contentDescription = metadata.title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            // Fetching bar when no preview yet
+            if (card.isFetchingMetadata && meta == null) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp)
+                            .clip(CircleShape),
+                        color = primaryAccent,
+                        trackColor = glass.subtleDivider
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Reading ${card.platformBrand.name} link...",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = glass.textSecondary
+                        )
+                        Text(
+                            text = "Cancel",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = primaryAccent,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable(onClick = onCancelFetch)
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+
+            // Friendly error banner
+            if (card.errorMessage != null && !card.isFetchingMetadata) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = Color(0xFFEF4444).copy(alpha = if (glass.isDark) 0.16f else 0.10f),
+                    border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.35f))
+                ) {
+                    Text(
+                        text = card.errorMessage,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (glass.isDark) Color(0xFFFCA5A5) else Color(0xFFB91C1C),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp)
+                    )
+                }
+            }
+
+            // Subtle Cookie Bar (only for Stories / private links / auth error)
+            if (showCookieBar) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = glass.innerFill,
+                    border = BorderStroke(1.dp, primaryAccent.copy(alpha = 0.35f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.LockOpen,
+                                contentDescription = null,
+                                tint = primaryAccent,
+                                modifier = Modifier.size(17.dp)
+                            )
+                            Text(
+                                text = "Story or private link? Sign in to unlock.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = glass.textPrimary
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Surface(
+                            shape = CircleShape,
+                            color = primaryAccent,
+                            modifier = Modifier.clickable(onClick = onOpenCookieConnect)
+                        ) {
+                            Text(
+                                text = "Connect",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (meta != null) {
+                // Collapsible Card Header (tapping morphs wave colors & toggles expand)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable(onClick = onFocusToggleExpand)
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    // Compact thumbnail shown when collapsed
+                    if (!card.isExpanded && !meta.thumbnailUrl.isNullOrBlank()) {
+                        AsyncImage(
+                            model = meta.thumbnailUrl,
+                            contentDescription = meta.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(52.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(glass.innerFill)
+                        )
+                    }
+
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(primaryAccent)
+                            )
+                            Text(
+                                text = meta.platformName,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = primaryAccent
+                            )
+                            if (card.downloadState == CardDownloadState.QUEUED) {
+                                Text(
+                                    text = "• Queued",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = glass.textSecondary
+                                )
+                            } else if (card.downloadState == CardDownloadState.DOWNLOADING) {
+                                Text(
+                                    text = "• ${card.downloadProgress.toInt()}%",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = primaryAccent
+                                )
+                            } else if (card.downloadState == CardDownloadState.COMPLETED) {
+                                Icon(
+                                    imageVector = Icons.Outlined.CheckCircle,
+                                    contentDescription = "Saved",
+                                    tint = MintSignal,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                        }
+
+                        Text(
+                            text = meta.title,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = glass.textPrimary,
+                            maxLines = if (card.isExpanded) 2 else 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+
+                        val subLine = buildString {
+                            append(meta.uploader)
+                            if (!meta.viewCountText.isNullOrBlank()) {
+                                append(" • ")
+                                append(meta.viewCountText)
+                            }
+                        }
+                        Text(
+                            text = subLine,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = glass.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Icon(
+                        imageVector = if (card.isExpanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                        contentDescription = if (card.isExpanded) "Collapse" else "Expand",
+                        tint = glass.textSecondary
                     )
                 }
 
-                // Platform pill top-left
-                Surface(
-                    shape = CircleShape,
-                    color = Color.Black.copy(alpha = 0.62f),
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(10.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(primaryAccent)
-                        )
-                        Text(
-                            text = metadata.platformName,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = Color.White
-                        )
-                    }
-                }
-
-                // Duration pill bottom-right (hidden while preview-only)
-                if (metadata.durationText.isNotBlank()) {
-                    Surface(
-                        shape = CircleShape,
-                        color = Color.Black.copy(alpha = 0.68f),
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(10.dp)
-                    ) {
-                        Text(
-                            text = metadata.durationText,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = Color.White,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                        )
-                    }
-                }
-            }
-
-            // Title & Channel Metadata
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = metadata.title,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = glass.textPrimary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-                val subLine = buildString {
-                    append(metadata.uploader)
-                    if (!metadata.viewCountText.isNullOrBlank()) {
-                        append(" • ")
-                        append(metadata.viewCountText)
-                    }
-                }
-                Text(
-                    text = subLine,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = glass.textSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            // 4-Way Segmented Glass Switcher: Video | Audio | Text | Cover
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(glass.innerFill)
-                    .border(1.dp, glass.subtleDivider, RoundedCornerShape(18.dp))
-                    .padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                MediaTab.entries.forEach { tab ->
-                    val selected = uiState.selectedMediaTab == tab
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(14.dp))
-                            .then(
-                                if (selected) {
-                                    Modifier.background(
-                                        Brush.horizontalGradient(
-                                            listOf(primaryAccent, secondaryAccent.copy(alpha = 0.88f))
-                                        )
-                                    )
-                                } else {
-                                    Modifier
-                                }
-                            )
-                            .clickable { onSelectMediaTab(tab) }
-                            .padding(vertical = 9.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = tab.label,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                            color = if (selected) Color.White else glass.textSecondary
-                        )
-                    }
-                }
-            }
-
-            // Live Progress + Speed Readout + Real Cancel Button
-            AnimatedVisibility(
-                visible = uiState.isDownloading,
-                enter = fadeIn() + expandVertically(),
-                exit = fadeOut() + shrinkVertically()
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = glass.innerFill,
-                    border = BorderStroke(1.dp, primaryAccent.copy(alpha = 0.45f))
+                // Expanded Card Body
+                AnimatedVisibility(
+                    visible = card.isExpanded,
+                    enter = fadeIn() + expandVertically(),
+                    exit = fadeOut() + shrinkVertically()
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                            .clickable(
+                                interactionSource = null,
+                                indication = null,
+                                onClick = onFocus
+                            ),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = uiState.downloadStatusText.ifBlank { "Downloading..." },
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = glass.textPrimary
-                                )
-                                if (uiState.downloadSpeedLabel.isNotBlank()) {
-                                    Text(
-                                        text = uiState.downloadSpeedLabel,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = primaryAccent
-                                    )
-                                }
-                            }
-                            OutlinedButton(
-                                onClick = onCancelClick,
-                                shape = CircleShape,
-                                border = BorderStroke(1.dp, primaryAccent.copy(alpha = 0.6f)),
-                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
-                                modifier = Modifier.height(32.dp)
-                            ) {
-                                Text(
-                                    text = "Cancel",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = glass.textPrimary
-                                )
-                            }
-                        }
-
-                        LinearProgressIndicator(
-                            progress = { (uiState.downloadProgress / 100f).coerceIn(0.02f, 1f) },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(7.dp)
-                                .clip(CircleShape),
-                            color = primaryAccent,
-                            trackColor = glass.subtleDivider
-                        )
-                    }
-                }
-            }
-
-            // Skeleton quality pills while Stage 2 runs in background
-            if (metadata.isPreviewOnly && uiState.isFetchingMetadata && uiState.selectedMediaTab != MediaTab.COVER) {
-                QualitySkeletonRow(
-                    primaryAccent = primaryAccent,
-                    onCancelClick = onCancelClick
-                )
-            } else {
-                when (uiState.selectedMediaTab) {
-                    MediaTab.VIDEO -> {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            metadata.videoQualities.forEach { option ->
-                                val selected = uiState.selectedVideoQuality?.height == option.height
-                                SelectableOptionChip(
-                                    title = option.label,
-                                    subtitle = option.sizeText,
-                                    selected = selected,
-                                    primaryAccent = primaryAccent,
-                                    onClick = { onSelectVideoQuality(option) }
-                                )
-                            }
-                        }
-
-                        GlassToggleRow(
-                            title = "Include audio",
-                            subtitle = if (uiState.includeAudioInVideo) "Full video with sound" else "Muted video stream for editing",
-                            checked = uiState.includeAudioInVideo,
-                            accent = primaryAccent,
-                            onCheckedChange = onToggleIncludeAudio
-                        )
-
-                        if (!uiState.isDownloading && !metadata.isPreviewOnly) {
-                            PrimaryGradientDownloadButton(
-                                text = "Download",
-                                primaryAccent = primaryAccent,
-                                secondaryAccent = secondaryAccent,
-                                onClick = onDownloadClick
-                            )
-                        }
-                    }
-
-                    MediaTab.AUDIO -> {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            metadata.audioBitrates.forEach { option ->
-                                val selected = uiState.selectedAudioBitrate?.kbps == option.kbps
-                                SelectableOptionChip(
-                                    title = option.label,
-                                    subtitle = option.sizeText,
-                                    selected = selected,
-                                    primaryAccent = primaryAccent,
-                                    onClick = { onSelectAudioBitrate(option) }
-                                )
-                            }
-                        }
-
-                        GlassToggleRow(
-                            title = "Embed cover art",
-                            subtitle = "Include artwork and track metadata in MP3",
-                            checked = uiState.embedCoverArtInAudio,
-                            accent = primaryAccent,
-                            onCheckedChange = onToggleEmbedCover
-                        )
-
-                        if (!uiState.isDownloading && !metadata.isPreviewOnly) {
-                            PrimaryGradientDownloadButton(
-                                text = "Download",
-                                primaryAccent = primaryAccent,
-                                secondaryAccent = secondaryAccent,
-                                onClick = onDownloadClick
-                            )
-                        }
-                    }
-
-                    MediaTab.TEXT -> {
-                        TranscriptTabContent(
-                            uiState = uiState,
-                            primaryAccent = primaryAccent,
-                            secondaryAccent = secondaryAccent,
-                            onCancelClick = onCancelClick,
-                            onSelectSubtitleLanguage = onSelectSubtitleLanguage,
-                            onTranscriptSearchChanged = onTranscriptSearchChanged,
-                            onToggleTimestamps = onToggleTimestamps,
-                            onCopyTranscript = onCopyTranscript,
-                            onSaveTxt = onSaveTxt,
-                            onSaveSrt = onSaveSrt,
-                            onGenerateOfflineTranscript = onGenerateOfflineTranscript
-                        )
-                    }
-
-                    MediaTab.COVER -> {
-                        Surface(
-                            shape = RoundedCornerShape(18.dp),
-                            color = glass.innerFill,
-                            border = BorderStroke(1.dp, glass.subtleDivider)
-                        ) {
-                            Row(
+                        // Standard thumbnail preview on Video / Audio / Text tabs
+                        if (card.selectedMediaTab != MediaTab.COVER && !meta.thumbnailUrl.isNullOrBlank()) {
+                            Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                    .aspectRatio(16f / 9f)
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .background(glass.innerFill)
                             ) {
-                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(
-                                        text = "Full-resolution cover",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = glass.textPrimary
-                                    )
-                                    Text(
-                                        text = "${metadata.thumbnailResolutionText ?: "HD"} • Saves to /Pictures/Prism",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = glass.textSecondary
-                                    )
-                                }
-                                Icon(
-                                    imageVector = Icons.Outlined.Image,
-                                    contentDescription = null,
-                                    tint = primaryAccent
+                                AsyncImage(
+                                    model = meta.thumbnailUrl,
+                                    contentDescription = meta.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
                                 )
+                                if (meta.durationText.isNotBlank()) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = Color.Black.copy(alpha = 0.68f),
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .padding(10.dp)
+                                    ) {
+                                        Text(
+                                            text = meta.durationText,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = Color.White,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
                             }
                         }
 
-                        if (!uiState.isDownloading && !metadata.thumbnailUrl.isNullOrBlank()) {
-                            PrimaryGradientDownloadButton(
-                                text = "Download",
+                        // 4-Way Segmented Switcher: Video | Audio | Text | Cover
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(glass.innerFill)
+                                .border(1.dp, glass.subtleDivider, RoundedCornerShape(16.dp))
+                                .padding(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            MediaTab.entries.forEach { tab ->
+                                val selected = card.selectedMediaTab == tab
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .then(
+                                            if (selected) {
+                                                Modifier.background(
+                                                    Brush.horizontalGradient(
+                                                        listOf(primaryAccent, secondaryAccent.copy(alpha = 0.88f))
+                                                    )
+                                                )
+                                            } else {
+                                                Modifier
+                                            }
+                                        )
+                                        .clickable { onSelectMediaTab(tab) }
+                                        .padding(vertical = 8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = tab.label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (selected) Color.White else glass.textSecondary
+                                    )
+                                }
+                            }
+                        }
+
+                        // Active Download / Queued Progress Bar + Cancel
+                        AnimatedVisibility(
+                            visible = card.downloadState == CardDownloadState.DOWNLOADING ||
+                                card.downloadState == CardDownloadState.QUEUED,
+                            enter = fadeIn() + expandVertically(),
+                            exit = fadeOut() + shrinkVertically()
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = glass.innerFill,
+                                border = BorderStroke(1.dp, primaryAccent.copy(alpha = 0.45f))
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(9.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = card.downloadStatusText.ifBlank {
+                                                    if (card.isQueued) "Queued" else "Downloading..."
+                                                },
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = glass.textPrimary
+                                            )
+                                            if (card.downloadSpeedLabel.isNotBlank()) {
+                                                Text(
+                                                    text = card.downloadSpeedLabel,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = primaryAccent
+                                                )
+                                            }
+                                        }
+                                        OutlinedButton(
+                                            onClick = onCancelDownload,
+                                            shape = CircleShape,
+                                            border = BorderStroke(1.dp, primaryAccent.copy(alpha = 0.6f)),
+                                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                                            modifier = Modifier.height(32.dp)
+                                        ) {
+                                            Text(
+                                                text = "Cancel",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = glass.textPrimary
+                                            )
+                                        }
+                                    }
+
+                                    if (card.isDownloading) {
+                                        LinearProgressIndicator(
+                                            progress = { (card.downloadProgress / 100f).coerceIn(0.02f, 1f) },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(6.dp)
+                                                .clip(CircleShape),
+                                            color = primaryAccent,
+                                            trackColor = glass.subtleDivider
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Skeleton quality pills while Stage 2 runs in background
+                        if (meta.isPreviewOnly && card.isFetchingMetadata && card.selectedMediaTab != MediaTab.COVER) {
+                            QualitySkeletonRow(
                                 primaryAccent = primaryAccent,
-                                secondaryAccent = secondaryAccent,
-                                onClick = onDownloadClick
+                                onCancelClick = onCancelFetch
                             )
+                        } else {
+                            when (card.selectedMediaTab) {
+                                MediaTab.VIDEO -> {
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        meta.videoQualities.forEach { option ->
+                                            SelectableOptionChip(
+                                                title = option.label,
+                                                subtitle = option.sizeText,
+                                                selected = card.selectedVideoQuality?.height == option.height,
+                                                primaryAccent = primaryAccent,
+                                                onClick = { onSelectVideoQuality(option) }
+                                            )
+                                        }
+                                    }
+
+                                    GlassToggleRow(
+                                        title = "Include audio",
+                                        subtitle = if (card.includeAudioInVideo) "Full video with sound" else "Muted video stream for editing",
+                                        checked = card.includeAudioInVideo,
+                                        accent = primaryAccent,
+                                        onCheckedChange = onToggleIncludeAudio
+                                    )
+
+                                    if (!card.isDownloading && !card.isQueued && !meta.isPreviewOnly) {
+                                        PrimaryGradientDownloadButton(
+                                            text = "Download",
+                                            primaryAccent = primaryAccent,
+                                            secondaryAccent = secondaryAccent,
+                                            onClick = onDownloadClick
+                                        )
+                                    }
+                                }
+
+                                MediaTab.AUDIO -> {
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        meta.audioBitrates.forEach { option ->
+                                            SelectableOptionChip(
+                                                title = option.label,
+                                                subtitle = option.sizeText,
+                                                selected = card.selectedAudioBitrate?.kbps == option.kbps,
+                                                primaryAccent = primaryAccent,
+                                                onClick = { onSelectAudioBitrate(option) }
+                                            )
+                                        }
+                                    }
+
+                                    GlassToggleRow(
+                                        title = "Embed cover art",
+                                        subtitle = "Include artwork and track metadata in MP3",
+                                        checked = card.embedCoverArtInAudio,
+                                        accent = primaryAccent,
+                                        onCheckedChange = onToggleEmbedCover
+                                    )
+
+                                    if (!card.isDownloading && !card.isQueued && !meta.isPreviewOnly) {
+                                        PrimaryGradientDownloadButton(
+                                            text = "Download",
+                                            primaryAccent = primaryAccent,
+                                            secondaryAccent = secondaryAccent,
+                                            onClick = onDownloadClick
+                                        )
+                                    }
+                                }
+
+                                MediaTab.TEXT -> {
+                                    TranscriptReaderSection(
+                                        cues = card.transcriptCues,
+                                        isLoading = card.isLoadingTranscript,
+                                        progress = card.transcriptProgress,
+                                        statusText = card.transcriptStatusText,
+                                        searchQuery = card.transcriptSearchQuery,
+                                        showTimestamps = card.showTranscriptTimestamps,
+                                        noEmbeddedCaptions = card.noEmbeddedCaptions,
+                                        isOfflineModelReady = isOfflineModelReady,
+                                        errorMessage = card.transcriptError,
+                                        availableTracks = card.availableSubtitleTracks,
+                                        selectedTrackCode = card.selectedSubtitleCode,
+                                        primaryAccent = primaryAccent,
+                                        secondaryAccent = secondaryAccent,
+                                        onCancel = onCancelTranscript,
+                                        onSelectLanguage = onSelectSubtitleLanguage,
+                                        onSearchChanged = onTranscriptSearchChanged,
+                                        onToggleTimestamps = onToggleTimestamps,
+                                        onCopy = onCopyTranscript,
+                                        onSaveTxt = onSaveTxt,
+                                        onSaveSrt = onSaveSrt,
+                                        onGenerateOffline = onGenerateOfflineTranscript
+                                    )
+                                }
+
+                                MediaTab.COVER -> {
+                                    NativeAspectCoverTab(
+                                        meta = meta,
+                                        primaryAccent = primaryAccent,
+                                        secondaryAccent = secondaryAccent,
+                                        isDownloading = card.isDownloading,
+                                        onOpenLightbox = { resLabel ->
+                                            onOpenCoverLightbox(meta, resLabel)
+                                        },
+                                        onDownload = onDownloadClick
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -970,92 +1270,245 @@ private fun LiveMediaWorkspaceCard(
 }
 
 @Composable
-private fun QualitySkeletonRow(
+private fun NativeAspectCoverTab(
+    meta: MediaMetadata,
     primaryAccent: Color,
-    onCancelClick: () -> Unit
+    secondaryAccent: Color,
+    isDownloading: Boolean,
+    onOpenLightbox: (String) -> Unit,
+    onDownload: () -> Unit
 ) {
     val glass = LocalPrismGlass.current
-    val shimmerTransition = rememberInfiniteTransition(label = "skeletonPulse")
-    val pulseAlpha by shimmerTransition.animateFloat(
-        initialValue = 0.35f,
-        targetValue = 0.85f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 750),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "pulseAlpha"
-    )
+    var intrinsicW by remember(meta.thumbnailUrl) { mutableIntStateOf(meta.mediaWidth) }
+    var intrinsicH by remember(meta.thumbnailUrl) { mutableIntStateOf(meta.mediaHeight) }
+
+    val ratio = if (intrinsicW > 0 && intrinsicH > 0) {
+        (intrinsicW.toFloat() / intrinsicH.toFloat()).coerceIn(0.45f, 2.4f)
+    } else {
+        16f / 9f
+    }
+
+    val orientationLabel = when {
+        intrinsicW <= 0 || intrinsicH <= 0 -> "Original Ratio"
+        intrinsicW.toFloat() / intrinsicH.toFloat() >= 1.15f -> "Horizontal"
+        intrinsicH.toFloat() / intrinsicW.toFloat() >= 1.15f -> "Vertical"
+        else -> "Square"
+    }
+
+    val resBadgeText = if (intrinsicW > 0 && intrinsicH > 0) {
+        "$intrinsicW × $intrinsicH • $orientationLabel"
+    } else {
+        meta.thumbnailResolutionText ?: "HD Cover"
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            repeat(3) {
-                Box(
+        if (!meta.thumbnailUrl.isNullOrBlank()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(Color.Black.copy(alpha = if (glass.isDark) 0.42f else 0.08f))
+                    .border(1.dp, glass.subtleDivider, RoundedCornerShape(20.dp))
+                    .clickable { onOpenLightbox(resBadgeText) },
+                contentAlignment = Alignment.Center
+            ) {
+                AsyncImage(
+                    model = meta.thumbnailUrl,
+                    contentDescription = meta.title,
+                    contentScale = ContentScale.Fit,
+                    onSuccess = { state ->
+                        val w = state.result.drawable.intrinsicWidth
+                        val h = state.result.drawable.intrinsicHeight
+                        if (w > 0 && h > 0) {
+                            intrinsicW = w
+                            intrinsicH = h
+                        }
+                    },
                     modifier = Modifier
-                        .weight(1f)
-                        .height(50.dp)
-                        .alpha(pulseAlpha)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(glass.innerFill)
-                        .border(1.dp, glass.subtleDivider, RoundedCornerShape(16.dp))
+                        .fillMaxWidth()
+                        .heightIn(min = 160.dp, max = 420.dp)
+                        .aspectRatio(ratio)
+                )
+
+                // Resolution & orientation badge
+                Surface(
+                    shape = CircleShape,
+                    color = Color.Black.copy(alpha = 0.68f),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(10.dp)
+                ) {
+                    Text(
+                        text = resBadgeText,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp)
+                    )
+                }
+
+                // Subtle fullscreen expand hint pill
+                Surface(
+                    shape = CircleShape,
+                    color = Color.Black.copy(alpha = 0.64f),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.24f)),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Fullscreen,
+                            contentDescription = "Fullscreen",
+                            tint = Color.White,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = "Zoom",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White
+                        )
+                    }
+                }
+            }
+
+            if (!isDownloading) {
+                PrimaryGradientDownloadButton(
+                    text = "Save HD Cover",
+                    primaryAccent = primaryAccent,
+                    secondaryAccent = secondaryAccent,
+                    onClick = onDownload
                 )
             }
         }
+    }
+}
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+@Composable
+private fun LocalTranscriptGlassCard(
+    localState: LocalTranscriptState,
+    primaryAccent: Color,
+    secondaryAccent: Color,
+    onCancel: () -> Unit,
+    onDismiss: () -> Unit,
+    onSearchChanged: (String) -> Unit,
+    onToggleTimestamps: () -> Unit,
+    onCopy: (String) -> Unit,
+    onSaveTxt: () -> Unit,
+    onSaveSrt: () -> Unit
+) {
+    val glass = LocalPrismGlass.current
+
+    GlassCard(
+        accentHighlight = primaryAccent,
+        contentPadding = PaddingValues(16.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(16.dp),
-                    strokeWidth = 2.dp,
-                    color = primaryAccent
-                )
-                Text(
-                    text = "Finding formats...",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = glass.textSecondary
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.GraphicEq,
+                        contentDescription = null,
+                        tint = primaryAccent,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Column {
+                        Text(
+                            text = localState.fileName.ifBlank { "Local Media" },
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = glass.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "Offline Transcript",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = glass.textSecondary
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Close,
+                        contentDescription = "Close",
+                        tint = glass.textSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
             }
-            Text(
-                text = "Cancel",
-                style = MaterialTheme.typography.labelMedium,
-                color = primaryAccent,
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .clickable(onClick = onCancelClick)
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
+
+            TranscriptReaderSection(
+                cues = localState.cues,
+                isLoading = localState.isProcessing,
+                progress = localState.progress,
+                statusText = localState.statusText,
+                searchQuery = localState.searchQuery,
+                showTimestamps = localState.showTimestamps,
+                noEmbeddedCaptions = false,
+                isOfflineModelReady = true,
+                errorMessage = localState.errorMessage,
+                availableTracks = emptyList(),
+                selectedTrackCode = null,
+                primaryAccent = primaryAccent,
+                secondaryAccent = secondaryAccent,
+                onCancel = onCancel,
+                onSelectLanguage = {},
+                onSearchChanged = onSearchChanged,
+                onToggleTimestamps = onToggleTimestamps,
+                onCopy = onCopy,
+                onSaveTxt = onSaveTxt,
+                onSaveSrt = onSaveSrt,
+                onGenerateOffline = {}
             )
         }
     }
 }
 
 @Composable
-private fun TranscriptTabContent(
-    uiState: PrismUiState,
+private fun TranscriptReaderSection(
+    cues: List<TranscriptCue>,
+    isLoading: Boolean,
+    progress: Float,
+    statusText: String,
+    searchQuery: String,
+    showTimestamps: Boolean,
+    noEmbeddedCaptions: Boolean,
+    isOfflineModelReady: Boolean,
+    errorMessage: String?,
+    availableTracks: List<io.github.tosifbuilds.prism.model.SubtitleTrack>,
+    selectedTrackCode: String?,
     primaryAccent: Color,
     secondaryAccent: Color,
-    onCancelClick: () -> Unit,
-    onSelectSubtitleLanguage: (String) -> Unit,
-    onTranscriptSearchChanged: (String) -> Unit,
+    onCancel: () -> Unit,
+    onSelectLanguage: (String) -> Unit,
+    onSearchChanged: (String) -> Unit,
     onToggleTimestamps: () -> Unit,
-    onCopyTranscript: (String) -> Unit,
+    onCopy: (String) -> Unit,
     onSaveTxt: () -> Unit,
     onSaveSrt: () -> Unit,
-    onGenerateOfflineTranscript: () -> Unit
+    onGenerateOffline: () -> Unit
 ) {
     val glass = LocalPrismGlass.current
     val clipboard = LocalClipboardManager.current
     var showLangMenu by remember { mutableStateOf(false) }
 
-    if (uiState.isLoadingTranscript) {
+    if (isLoading) {
         Surface(
             shape = RoundedCornerShape(18.dp),
             color = glass.innerFill,
@@ -1073,18 +1526,18 @@ private fun TranscriptTabContent(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = uiState.transcriptStatusText,
+                        text = statusText.ifBlank { "Working..." },
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = glass.textPrimary,
                         modifier = Modifier.weight(1f)
                     )
-                    TextButton(onClick = onCancelClick) {
+                    TextButton(onClick = onCancel) {
                         Text("Cancel", color = primaryAccent)
                     }
                 }
                 LinearProgressIndicator(
-                    progress = { (uiState.transcriptProgress / 100f).coerceIn(0.05f, 1f) },
+                    progress = { (progress / 100f).coerceIn(0.04f, 1f) },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(6.dp)
@@ -1097,79 +1550,85 @@ private fun TranscriptTabContent(
         return
     }
 
-    if (uiState.transcriptCues.isNotEmpty()) {
-        val filteredCues = remember(uiState.transcriptCues, uiState.transcriptSearchQuery) {
-            PrismViewModel.filterCues(uiState.transcriptCues, uiState.transcriptSearchQuery)
+    if (cues.isNotEmpty()) {
+        val filteredCues = remember(cues, searchQuery) {
+            PrismViewModel.filterCues(cues, searchQuery)
         }
-        val activeLangLabel = remember(uiState.availableSubtitleTracks, uiState.selectedSubtitleCode) {
-            uiState.availableSubtitleTracks
-                .firstOrNull { it.code == uiState.selectedSubtitleCode }
-                ?.label
-                ?: uiState.selectedSubtitleCode?.uppercase()
+        val activeLangLabel = remember(availableTracks, selectedTrackCode) {
+            availableTracks.firstOrNull { it.code == selectedTrackCode }?.label
+                ?: selectedTrackCode?.uppercase()
                 ?: "Default"
         }
 
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Box {
-                    Surface(
-                        shape = CircleShape,
-                        color = glass.innerFill,
-                        border = BorderStroke(1.dp, glass.subtleDivider),
-                        modifier = Modifier.clickable(enabled = uiState.availableSubtitleTracks.size > 1) {
-                            showLangMenu = true
-                        }
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                if (availableTracks.isNotEmpty()) {
+                    Box {
+                        Surface(
+                            shape = CircleShape,
+                            color = glass.innerFill,
+                            border = BorderStroke(1.dp, glass.subtleDivider),
+                            modifier = Modifier.clickable(enabled = availableTracks.size > 1) {
+                                showLangMenu = true
+                            }
                         ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Language,
-                                contentDescription = "Language",
-                                tint = primaryAccent,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                text = activeLangLabel,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = glass.textPrimary,
-                                maxLines = 1
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Language,
+                                    contentDescription = "Language",
+                                    tint = primaryAccent,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = activeLangLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = glass.textPrimary,
+                                    maxLines = 1
+                                )
+                            }
                         }
-                    }
 
-                    DropdownMenu(
-                        expanded = showLangMenu,
-                        onDismissRequest = { showLangMenu = false }
-                    ) {
-                        uiState.availableSubtitleTracks.forEach { track ->
-                            DropdownMenuItem(
-                                text = { Text(track.label) },
-                                onClick = {
-                                    showLangMenu = false
-                                    onSelectSubtitleLanguage(track.code)
-                                }
-                            )
+                        DropdownMenu(
+                            expanded = showLangMenu,
+                            onDismissRequest = { showLangMenu = false }
+                        ) {
+                            availableTracks.forEach { track ->
+                                DropdownMenuItem(
+                                    text = { Text(track.label) },
+                                    onClick = {
+                                        showLangMenu = false
+                                        onSelectLanguage(track.code)
+                                    }
+                                )
+                            }
                         }
                     }
+                } else {
+                    Text(
+                        text = "${cues.size} lines",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = glass.textSecondary
+                    )
                 }
 
                 Surface(
                     shape = CircleShape,
-                    color = if (uiState.showTranscriptTimestamps) {
+                    color = if (showTimestamps) {
                         primaryAccent.copy(alpha = if (glass.isDark) 0.24f else 0.14f)
                     } else {
                         glass.innerFill
                     },
                     border = BorderStroke(
                         1.dp,
-                        if (uiState.showTranscriptTimestamps) primaryAccent.copy(alpha = 0.55f) else glass.subtleDivider
+                        if (showTimestamps) primaryAccent.copy(alpha = 0.55f) else glass.subtleDivider
                     ),
                     modifier = Modifier.clickable(onClick = onToggleTimestamps)
                 ) {
@@ -1181,7 +1640,7 @@ private fun TranscriptTabContent(
                         Icon(
                             imageVector = Icons.Outlined.Schedule,
                             contentDescription = "Timestamps",
-                            tint = if (uiState.showTranscriptTimestamps) primaryAccent else glass.textSecondary,
+                            tint = if (showTimestamps) primaryAccent else glass.textSecondary,
                             modifier = Modifier.size(15.dp)
                         )
                         Text(
@@ -1194,8 +1653,8 @@ private fun TranscriptTabContent(
             }
 
             OutlinedTextField(
-                value = uiState.transcriptSearchQuery,
-                onValueChange = onTranscriptSearchChanged,
+                value = searchQuery,
+                onValueChange = onSearchChanged,
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
                 shape = RoundedCornerShape(16.dp),
@@ -1215,7 +1674,7 @@ private fun TranscriptTabContent(
                     )
                 },
                 trailingIcon = {
-                    if (uiState.transcriptSearchQuery.isNotBlank()) {
+                    if (searchQuery.isNotBlank()) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.padding(end = 6.dp)
@@ -1226,7 +1685,7 @@ private fun TranscriptTabContent(
                                 color = primaryAccent
                             )
                             IconButton(
-                                onClick = { onTranscriptSearchChanged("") },
+                                onClick = { onSearchChanged("") },
                                 modifier = Modifier.size(28.dp)
                             ) {
                                 Icon(
@@ -1271,7 +1730,7 @@ private fun TranscriptTabContent(
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 160.dp, max = 290.dp),
+                            .heightIn(min = 140.dp, max = 270.dp),
                         contentPadding = PaddingValues(14.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
@@ -1281,7 +1740,7 @@ private fun TranscriptTabContent(
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 verticalAlignment = Alignment.Top
                             ) {
-                                if (uiState.showTranscriptTimestamps) {
+                                if (showTimestamps) {
                                     Text(
                                         text = cue.timestampLabel,
                                         style = MaterialTheme.typography.labelMedium,
@@ -1290,7 +1749,7 @@ private fun TranscriptTabContent(
                                     )
                                 }
                                 Text(
-                                    text = highlightQuery(cue.text, uiState.transcriptSearchQuery, primaryAccent),
+                                    text = highlightQuery(cue.text, searchQuery, primaryAccent),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = glass.textPrimary,
                                     modifier = Modifier.weight(1f)
@@ -1311,10 +1770,10 @@ private fun TranscriptTabContent(
                     primaryAccent = primaryAccent,
                     onClick = {
                         val formatted = filteredCues.joinToString("\n") { c ->
-                            if (uiState.showTranscriptTimestamps) "[${c.timestampLabel}] ${c.text}" else c.text
+                            if (showTimestamps) "[${c.timestampLabel}] ${c.text}" else c.text
                         }
                         clipboard.setText(AnnotatedString(formatted))
-                        onCopyTranscript("Copied transcript")
+                        onCopy("Copied transcript")
                     },
                     modifier = Modifier.weight(1f)
                 )
@@ -1334,17 +1793,16 @@ private fun TranscriptTabContent(
                 )
             }
         }
-    } else if (uiState.noEmbeddedCaptions) {
-        // 100% Free Offline Vosk Transcription Card (Zero API Keys!)
+    } else if (noEmbeddedCaptions) {
         Surface(
-            shape = RoundedCornerShape(20.dp),
+            shape = RoundedCornerShape(18.dp),
             color = glass.innerFill,
             border = BorderStroke(1.dp, glass.subtleDivider)
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(18.dp),
+                    .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
@@ -1353,23 +1811,23 @@ private fun TranscriptTabContent(
                     color = glass.textPrimary
                 )
                 Text(
-                    text = if (uiState.isOfflineModelReady) {
-                        "Transcribe the audio directly on your phone — free, offline, and private."
+                    text = if (isOfflineModelReady) {
+                        "Transcribe the audio directly on your phone — free and offline."
                     } else {
-                        "Generate a free offline transcript directly on your phone. Downloads a compact 36 MB Indian-English speech pack once."
+                        "Generate a free offline transcript on your phone. Downloads a compact 36 MB speech pack once."
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = glass.textSecondary
                 )
-                if (!uiState.transcriptError.isNullOrBlank()) {
+                if (!errorMessage.isNullOrBlank()) {
                     Text(
-                        text = uiState.transcriptError,
+                        text = errorMessage,
                         style = MaterialTheme.typography.bodyMedium,
                         color = Color(0xFFF87171)
                     )
                 }
                 Button(
-                    onClick = onGenerateOfflineTranscript,
+                    onClick = onGenerateOffline,
                     shape = RoundedCornerShape(16.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = primaryAccent,
@@ -1386,6 +1844,89 @@ private fun TranscriptTabContent(
                     Text("Generate Offline Transcript")
                 }
             }
+        }
+    } else if (!errorMessage.isNullOrBlank()) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = Color(0xFFEF4444).copy(alpha = if (glass.isDark) 0.16f else 0.10f),
+            border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.35f))
+        ) {
+            Text(
+                text = errorMessage,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (glass.isDark) Color(0xFFFCA5A5) else Color(0xFFB91C1C),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun QualitySkeletonRow(
+    primaryAccent: Color,
+    onCancelClick: () -> Unit
+) {
+    val glass = LocalPrismGlass.current
+    val shimmerTransition = rememberInfiniteTransition(label = "skeletonPulse")
+    val pulseAlpha by shimmerTransition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 0.85f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 750),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "pulseAlpha"
+    )
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            repeat(3) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .alpha(pulseAlpha)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(glass.innerFill)
+                        .border(1.dp, glass.subtleDivider, RoundedCornerShape(16.dp))
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = primaryAccent
+                )
+                Text(
+                    text = "Finding formats...",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = glass.textSecondary
+                )
+            }
+            Text(
+                text = "Cancel",
+                style = MaterialTheme.typography.labelMedium,
+                color = primaryAccent,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable(onClick = onCancelClick)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            )
         }
     }
 }
@@ -1498,7 +2039,7 @@ private fun PrimaryGradientDownloadButton(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(54.dp)
+            .height(52.dp)
             .clip(shape)
             .background(
                 Brush.horizontalGradient(

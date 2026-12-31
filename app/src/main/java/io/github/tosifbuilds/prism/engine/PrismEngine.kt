@@ -144,7 +144,9 @@ class PrismEngine(private val context: Context) {
             platformName = brand.name,
             videoQualities = videoQualities,
             audioBitrates = audioBitrates,
-            isPreviewOnly = false
+            isPreviewOnly = false,
+            mediaWidth = info.width,
+            mediaHeight = info.height
         )
     }
 

@@ -295,6 +295,37 @@ data class TranscriptCue(
     val text: String
 )
 
+enum class CardDownloadState {
+    IDLE,
+    QUEUED,
+    DOWNLOADING,
+    COMPLETED
+}
+
+data class HistoryEntry(
+    val url: String,
+    val title: String,
+    val thumbnailUrl: String?,
+    val platformName: String,
+    val createdAtEpochMs: Long
+) {
+    fun daysRemaining(nowMs: Long = System.currentTimeMillis()): Int {
+        val elapsedMs = (nowMs - createdAtEpochMs).coerceAtLeast(0L)
+        val remainingMs = (SEVEN_DAYS_MS - elapsedMs).coerceAtLeast(0L)
+        val days = ((remainingMs + DAY_MS - 1L) / DAY_MS).toInt()
+        return days.coerceIn(1, 7)
+    }
+
+    fun isExpired(nowMs: Long = System.currentTimeMillis()): Boolean {
+        return (nowMs - createdAtEpochMs) > SEVEN_DAYS_MS
+    }
+
+    companion object {
+        const val DAY_MS = 24L * 60L * 60L * 1000L
+        const val SEVEN_DAYS_MS = 7L * DAY_MS
+    }
+}
+
 data class MediaMetadata(
     val url: String,
     val title: String,
@@ -308,7 +339,9 @@ data class MediaMetadata(
     val platformName: String,
     val videoQualities: List<VideoQualityOption>,
     val audioBitrates: List<AudioBitrateOption>,
-    val isPreviewOnly: Boolean = false
+    val isPreviewOnly: Boolean = false,
+    val mediaWidth: Int = 0,
+    val mediaHeight: Int = 0
 )
 
 data class SavedItem(

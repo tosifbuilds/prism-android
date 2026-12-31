@@ -1,0 +1,5 @@
+Prism v1.1.0:
+- Multi-link workspace supporting up to 6 active links simultaneously with collapsible platform cards and a smart 2-slot concurrent download queue.
+- Slide-in frosted History drawer with 7-day auto-expiry, remaining days badges, and 1-tap reload.
+- Transcribe Local Video: pick any on-device video or audio file to generate an offline transcript via FFmpeg and Vosk with live progress, cancel, search, .TXT, and .SRT export.
+- Native aspect-ratio Cover previews (16:9, 9:16, 1:1) with a fullscreen pinch-to-zoom lightbox and instant HD save.
