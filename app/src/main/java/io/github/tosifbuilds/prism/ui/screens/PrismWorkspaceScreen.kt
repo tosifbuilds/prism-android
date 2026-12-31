@@ -2,6 +2,10 @@ package io.github.tosifbuilds.prism.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -46,8 +50,8 @@ import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.Image
-import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.Link
@@ -79,6 +83,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -129,7 +134,7 @@ fun PrismWorkspaceScreen(
     onCopyTranscript: (String) -> Unit,
     onSaveTxt: () -> Unit,
     onSaveSrt: () -> Unit,
-    onRunByokTranscript: () -> Unit,
+    onGenerateOfflineTranscript: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val glass = LocalPrismGlass.current
@@ -287,9 +292,9 @@ fun PrismWorkspaceScreen(
                     )
                 )
 
-                // Fetching indicator with Cancel
+                // Fetching bar when no Stage-1 instant preview is shown yet
                 AnimatedVisibility(
-                    visible = uiState.isFetchingMetadata,
+                    visible = uiState.isFetchingMetadata && uiState.metadata == null,
                     enter = fadeIn() + expandVertically(),
                     exit = fadeOut() + shrinkVertically()
                 ) {
@@ -347,7 +352,7 @@ fun PrismWorkspaceScreen(
                     }
                 }
 
-                // Subtle Local Session Cookie Bridge Bar (ONLY when Story/private link detected or auth required)
+                // Subtle Cookie Bar (only for Stories / private links / auth errors)
                 AnimatedVisibility(
                     visible = uiState.shouldShowCookieBar,
                     enter = fadeIn() + expandVertically(),
@@ -377,7 +382,7 @@ fun PrismWorkspaceScreen(
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Text(
-                                    text = "Story or private link? Sign in locally to unlock.",
+                                    text = "Story or private link? Sign in to unlock.",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = glass.textPrimary
                                 )
@@ -401,7 +406,7 @@ fun PrismWorkspaceScreen(
             }
         }
 
-        // 3. Either Live Media Card OR Clean Idle Hero Card
+        // 3. Live Media Card (Stage-1 preview OR Stage-2 full) OR Clean Idle Hero Card
         val meta = uiState.metadata
         if (meta != null) {
             LiveMediaWorkspaceCard(
@@ -422,7 +427,7 @@ fun PrismWorkspaceScreen(
                 onCopyTranscript = onCopyTranscript,
                 onSaveTxt = onSaveTxt,
                 onSaveSrt = onSaveSrt,
-                onRunByokTranscript = onRunByokTranscript
+                onGenerateOfflineTranscript = onGenerateOfflineTranscript
             )
         } else if (!uiState.isFetchingMetadata) {
             IdleHeroCard(
@@ -448,7 +453,6 @@ private fun PrismTopHeader(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        // Left compact glass brand badge with prism_launcher_icon.png
         Surface(
             shape = CircleShape,
             color = glass.cardFillTop,
@@ -490,7 +494,6 @@ private fun PrismTopHeader(
             }
         }
 
-        // Top-right Sun/Moon glass toggle
         Surface(
             shape = CircleShape,
             color = glass.cardFillTop,
@@ -619,7 +622,7 @@ private fun LiveMediaWorkspaceCard(
     onCopyTranscript: (String) -> Unit,
     onSaveTxt: () -> Unit,
     onSaveSrt: () -> Unit,
-    onRunByokTranscript: () -> Unit
+    onGenerateOfflineTranscript: () -> Unit
 ) {
     val glass = LocalPrismGlass.current
 
@@ -628,7 +631,7 @@ private fun LiveMediaWorkspaceCard(
         contentPadding = PaddingValues(18.dp)
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            // Thumbnail Preview Header
+            // Instant HD Thumbnail Preview Header
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -673,20 +676,22 @@ private fun LiveMediaWorkspaceCard(
                     }
                 }
 
-                // Duration pill bottom-right
-                Surface(
-                    shape = CircleShape,
-                    color = Color.Black.copy(alpha = 0.68f),
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(10.dp)
-                ) {
-                    Text(
-                        text = metadata.durationText,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Color.White,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                    )
+                // Duration pill bottom-right (hidden while preview-only)
+                if (metadata.durationText.isNotBlank()) {
+                    Surface(
+                        shape = CircleShape,
+                        color = Color.Black.copy(alpha = 0.68f),
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(10.dp)
+                    ) {
+                        Text(
+                            text = metadata.durationText,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
                 }
             }
 
@@ -757,7 +762,7 @@ private fun LiveMediaWorkspaceCard(
                 }
             }
 
-            // Live Progress Card + Real Cancel Button when downloading
+            // Live Progress + Speed Readout + Real Cancel Button
             AnimatedVisibility(
                 visible = uiState.isDownloading,
                 enter = fadeIn() + expandVertically(),
@@ -779,12 +784,21 @@ private fun LiveMediaWorkspaceCard(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = uiState.downloadStatusText.ifBlank { "Downloading..." },
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = glass.textPrimary
-                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = uiState.downloadStatusText.ifBlank { "Downloading..." },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = glass.textPrimary
+                                )
+                                if (uiState.downloadSpeedLabel.isNotBlank()) {
+                                    Text(
+                                        text = uiState.downloadSpeedLabel,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = primaryAccent
+                                    )
+                                }
+                            }
                             OutlinedButton(
                                 onClick = onCancelClick,
                                 shape = CircleShape,
@@ -813,137 +827,212 @@ private fun LiveMediaWorkspaceCard(
                 }
             }
 
-            // Active Format Controls
-            when (uiState.selectedMediaTab) {
-                MediaTab.VIDEO -> {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        metadata.videoQualities.forEach { option ->
-                            val selected = uiState.selectedVideoQuality?.height == option.height
-                            SelectableOptionChip(
-                                title = option.label,
-                                subtitle = option.sizeText,
-                                selected = selected,
-                                primaryAccent = primaryAccent,
-                                onClick = { onSelectVideoQuality(option) }
-                            )
-                        }
-                    }
-
-                    GlassToggleRow(
-                        title = "Include audio",
-                        subtitle = if (uiState.includeAudioInVideo) "Full video with sound" else "Muted video stream for editing",
-                        checked = uiState.includeAudioInVideo,
-                        accent = primaryAccent,
-                        onCheckedChange = onToggleIncludeAudio
-                    )
-
-                    if (!uiState.isDownloading) {
-                        PrimaryGradientDownloadButton(
-                            text = "Download",
-                            primaryAccent = primaryAccent,
-                            secondaryAccent = secondaryAccent,
-                            onClick = onDownloadClick
-                        )
-                    }
-                }
-
-                MediaTab.AUDIO -> {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        metadata.audioBitrates.forEach { option ->
-                            val selected = uiState.selectedAudioBitrate?.kbps == option.kbps
-                            SelectableOptionChip(
-                                title = option.label,
-                                subtitle = option.sizeText,
-                                selected = selected,
-                                primaryAccent = primaryAccent,
-                                onClick = { onSelectAudioBitrate(option) }
-                            )
-                        }
-                    }
-
-                    GlassToggleRow(
-                        title = "Embed cover art",
-                        subtitle = "Include artwork and track metadata in MP3",
-                        checked = uiState.embedCoverArtInAudio,
-                        accent = primaryAccent,
-                        onCheckedChange = onToggleEmbedCover
-                    )
-
-                    if (!uiState.isDownloading) {
-                        PrimaryGradientDownloadButton(
-                            text = "Download",
-                            primaryAccent = primaryAccent,
-                            secondaryAccent = secondaryAccent,
-                            onClick = onDownloadClick
-                        )
-                    }
-                }
-
-                MediaTab.TEXT -> {
-                    TranscriptTabContent(
-                        uiState = uiState,
-                        primaryAccent = primaryAccent,
-                        secondaryAccent = secondaryAccent,
-                        onCancelClick = onCancelClick,
-                        onSelectSubtitleLanguage = onSelectSubtitleLanguage,
-                        onTranscriptSearchChanged = onTranscriptSearchChanged,
-                        onToggleTimestamps = onToggleTimestamps,
-                        onCopyTranscript = onCopyTranscript,
-                        onSaveTxt = onSaveTxt,
-                        onSaveSrt = onSaveSrt,
-                        onRunByokTranscript = onRunByokTranscript
-                    )
-                }
-
-                MediaTab.COVER -> {
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = glass.innerFill,
-                        border = BorderStroke(1.dp, glass.subtleDivider)
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+            // Skeleton quality pills while Stage 2 runs in background
+            if (metadata.isPreviewOnly && uiState.isFetchingMetadata && uiState.selectedMediaTab != MediaTab.COVER) {
+                QualitySkeletonRow(
+                    primaryAccent = primaryAccent,
+                    onCancelClick = onCancelClick
+                )
+            } else {
+                when (uiState.selectedMediaTab) {
+                    MediaTab.VIDEO -> {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = "Full-resolution cover",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = glass.textPrimary
-                                )
-                                Text(
-                                    text = "${metadata.thumbnailResolutionText ?: "HD"} • Saves to Pictures/Prism",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = glass.textSecondary
+                            metadata.videoQualities.forEach { option ->
+                                val selected = uiState.selectedVideoQuality?.height == option.height
+                                SelectableOptionChip(
+                                    title = option.label,
+                                    subtitle = option.sizeText,
+                                    selected = selected,
+                                    primaryAccent = primaryAccent,
+                                    onClick = { onSelectVideoQuality(option) }
                                 )
                             }
-                            Icon(
-                                imageVector = Icons.Outlined.Image,
-                                contentDescription = null,
-                                tint = primaryAccent
+                        }
+
+                        GlassToggleRow(
+                            title = "Include audio",
+                            subtitle = if (uiState.includeAudioInVideo) "Full video with sound" else "Muted video stream for editing",
+                            checked = uiState.includeAudioInVideo,
+                            accent = primaryAccent,
+                            onCheckedChange = onToggleIncludeAudio
+                        )
+
+                        if (!uiState.isDownloading && !metadata.isPreviewOnly) {
+                            PrimaryGradientDownloadButton(
+                                text = "Download",
+                                primaryAccent = primaryAccent,
+                                secondaryAccent = secondaryAccent,
+                                onClick = onDownloadClick
                             )
                         }
                     }
 
-                    if (!uiState.isDownloading) {
-                        PrimaryGradientDownloadButton(
-                            text = "Download",
+                    MediaTab.AUDIO -> {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            metadata.audioBitrates.forEach { option ->
+                                val selected = uiState.selectedAudioBitrate?.kbps == option.kbps
+                                SelectableOptionChip(
+                                    title = option.label,
+                                    subtitle = option.sizeText,
+                                    selected = selected,
+                                    primaryAccent = primaryAccent,
+                                    onClick = { onSelectAudioBitrate(option) }
+                                )
+                            }
+                        }
+
+                        GlassToggleRow(
+                            title = "Embed cover art",
+                            subtitle = "Include artwork and track metadata in MP3",
+                            checked = uiState.embedCoverArtInAudio,
+                            accent = primaryAccent,
+                            onCheckedChange = onToggleEmbedCover
+                        )
+
+                        if (!uiState.isDownloading && !metadata.isPreviewOnly) {
+                            PrimaryGradientDownloadButton(
+                                text = "Download",
+                                primaryAccent = primaryAccent,
+                                secondaryAccent = secondaryAccent,
+                                onClick = onDownloadClick
+                            )
+                        }
+                    }
+
+                    MediaTab.TEXT -> {
+                        TranscriptTabContent(
+                            uiState = uiState,
                             primaryAccent = primaryAccent,
                             secondaryAccent = secondaryAccent,
-                            onClick = onDownloadClick
+                            onCancelClick = onCancelClick,
+                            onSelectSubtitleLanguage = onSelectSubtitleLanguage,
+                            onTranscriptSearchChanged = onTranscriptSearchChanged,
+                            onToggleTimestamps = onToggleTimestamps,
+                            onCopyTranscript = onCopyTranscript,
+                            onSaveTxt = onSaveTxt,
+                            onSaveSrt = onSaveSrt,
+                            onGenerateOfflineTranscript = onGenerateOfflineTranscript
                         )
+                    }
+
+                    MediaTab.COVER -> {
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = glass.innerFill,
+                            border = BorderStroke(1.dp, glass.subtleDivider)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = "Full-resolution cover",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = glass.textPrimary
+                                    )
+                                    Text(
+                                        text = "${metadata.thumbnailResolutionText ?: "HD"} • Saves to /Pictures/Prism",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = glass.textSecondary
+                                    )
+                                }
+                                Icon(
+                                    imageVector = Icons.Outlined.Image,
+                                    contentDescription = null,
+                                    tint = primaryAccent
+                                )
+                            }
+                        }
+
+                        if (!uiState.isDownloading && !metadata.thumbnailUrl.isNullOrBlank()) {
+                            PrimaryGradientDownloadButton(
+                                text = "Download",
+                                primaryAccent = primaryAccent,
+                                secondaryAccent = secondaryAccent,
+                                onClick = onDownloadClick
+                            )
+                        }
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun QualitySkeletonRow(
+    primaryAccent: Color,
+    onCancelClick: () -> Unit
+) {
+    val glass = LocalPrismGlass.current
+    val shimmerTransition = rememberInfiniteTransition(label = "skeletonPulse")
+    val pulseAlpha by shimmerTransition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 0.85f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 750),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "pulseAlpha"
+    )
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            repeat(3) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(50.dp)
+                        .alpha(pulseAlpha)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(glass.innerFill)
+                        .border(1.dp, glass.subtleDivider, RoundedCornerShape(16.dp))
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = primaryAccent
+                )
+                Text(
+                    text = "Finding formats...",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = glass.textSecondary
+                )
+            }
+            Text(
+                text = "Cancel",
+                style = MaterialTheme.typography.labelMedium,
+                color = primaryAccent,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable(onClick = onCancelClick)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            )
         }
     }
 }
@@ -960,7 +1049,7 @@ private fun TranscriptTabContent(
     onCopyTranscript: (String) -> Unit,
     onSaveTxt: () -> Unit,
     onSaveSrt: () -> Unit,
-    onRunByokTranscript: () -> Unit
+    onGenerateOfflineTranscript: () -> Unit
 ) {
     val glass = LocalPrismGlass.current
     val clipboard = LocalClipboardManager.current
@@ -972,31 +1061,37 @@ private fun TranscriptTabContent(
             color = glass.innerFill,
             border = BorderStroke(1.dp, glass.subtleDivider)
         ) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Row(
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(22.dp),
-                        strokeWidth = 2.4.dp,
-                        color = primaryAccent
-                    )
                     Text(
-                        text = "Preparing transcript...",
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = glass.textPrimary
+                        text = uiState.transcriptStatusText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = glass.textPrimary,
+                        modifier = Modifier.weight(1f)
                     )
+                    TextButton(onClick = onCancelClick) {
+                        Text("Cancel", color = primaryAccent)
+                    }
                 }
-                TextButton(onClick = onCancelClick) {
-                    Text("Cancel", color = primaryAccent)
-                }
+                LinearProgressIndicator(
+                    progress = { (uiState.transcriptProgress / 100f).coerceIn(0.05f, 1f) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(CircleShape),
+                    color = primaryAccent,
+                    trackColor = glass.subtleDivider
+                )
             }
         }
         return
@@ -1015,7 +1110,6 @@ private fun TranscriptTabContent(
         }
 
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            // Controls row: Language switcher + 00:00 timestamp toggle
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1066,7 +1160,6 @@ private fun TranscriptTabContent(
                     }
                 }
 
-                // 00:00 Timestamp visibility toggle
                 Surface(
                     shape = CircleShape,
                     color = if (uiState.showTranscriptTimestamps) {
@@ -1100,7 +1193,6 @@ private fun TranscriptTabContent(
                 }
             }
 
-            // Live Word Search Bar
             OutlinedTextField(
                 value = uiState.transcriptSearchQuery,
                 onValueChange = onTranscriptSearchChanged,
@@ -1157,7 +1249,6 @@ private fun TranscriptTabContent(
                 )
             )
 
-            // Transcript Lines Reader
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = glass.innerFill,
@@ -1210,7 +1301,6 @@ private fun TranscriptTabContent(
                 }
             }
 
-            // 1-Tap Copy, Save .TXT, Save .SRT
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1245,7 +1335,7 @@ private fun TranscriptTabContent(
             }
         }
     } else if (uiState.noEmbeddedCaptions) {
-        // Layer 2: Clean non-intrusive BYOK Fallback Card
+        // 100% Free Offline Vosk Transcription Card (Zero API Keys!)
         Surface(
             shape = RoundedCornerShape(20.dp),
             color = glass.innerFill,
@@ -1258,15 +1348,15 @@ private fun TranscriptTabContent(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "No built-in captions on this clip",
+                    text = "No built-in captions found",
                     style = MaterialTheme.typography.titleMedium,
                     color = glass.textPrimary
                 )
                 Text(
-                    text = if (uiState.transcriptAiApiKey.isNotBlank()) {
-                        "Generate a transcript directly from the audio using your saved ${uiState.transcriptAiProvider.label} key."
+                    text = if (uiState.isOfflineModelReady) {
+                        "Transcribe the audio directly on your phone — free, offline, and private."
                     } else {
-                        "Add a free Groq Whisper or Gemini key in More → Transcript AI to transcribe clips without captions."
+                        "Generate a free offline transcript directly on your phone. Downloads a compact 36 MB Indian-English speech pack once."
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = glass.textSecondary
@@ -1279,7 +1369,7 @@ private fun TranscriptTabContent(
                     )
                 }
                 Button(
-                    onClick = onRunByokTranscript,
+                    onClick = onGenerateOfflineTranscript,
                     shape = RoundedCornerShape(16.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = primaryAccent,
@@ -1288,18 +1378,12 @@ private fun TranscriptTabContent(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Icon(
-                        imageVector = Icons.Outlined.Key,
+                        imageVector = Icons.Outlined.GraphicEq,
                         contentDescription = null,
-                        modifier = Modifier.size(17.dp)
+                        modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = if (uiState.transcriptAiApiKey.isNotBlank()) {
-                            "Transcribe with ${uiState.transcriptAiProvider.label}"
-                        } else {
-                            "Set up Transcript AI"
-                        }
-                    )
+                    Text("Generate Offline Transcript")
                 }
             }
         }

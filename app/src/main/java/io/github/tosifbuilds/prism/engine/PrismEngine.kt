@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.drawable.BitmapDrawable
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import androidx.compose.ui.graphics.Color
 import androidx.core.graphics.ColorUtils
 import androidx.palette.graphics.Palette
@@ -25,23 +27,17 @@ import io.github.tosifbuilds.prism.model.MediaMetadata
 import io.github.tosifbuilds.prism.model.PlatformDetector
 import io.github.tosifbuilds.prism.model.PrismMediaException
 import io.github.tosifbuilds.prism.model.SubtitleTrack
-import io.github.tosifbuilds.prism.model.TranscriptAiProvider
 import io.github.tosifbuilds.prism.model.TranscriptCue
 import io.github.tosifbuilds.prism.model.VideoQualityOption
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.asRequestBody
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
@@ -51,19 +47,27 @@ data class Layer1TranscriptResult(
     val activeLanguageCode: String?
 )
 
+data class DownloadProgressSnapshot(
+    val percent: Float,
+    val etaSeconds: Long,
+    val speedLabel: String
+)
+
 class PrismEngine(private val context: Context) {
 
     private val appContext = context.applicationContext
 
     private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(90, TimeUnit.SECONDS)
-        .writeTimeout(90, TimeUnit.SECONDS)
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
         .build()
 
     private val imageLoader = ImageLoader.Builder(appContext)
         .okHttpClient(httpClient)
         .build()
+
+    private val ytdlpSpeedRegex = Regex("""at\s+([0-9.]+\s*[KMGTP]?i?B/s)""", RegexOption.IGNORE_CASE)
+    private val aria2SpeedRegex = Regex("""DL:([0-9.]+\s*[KMGTP]?i?B)""", RegexOption.IGNORE_CASE)
 
     suspend fun fetchMetadata(
         url: String,
@@ -94,7 +98,12 @@ class PrismEngine(private val context: Context) {
 
         val request = YoutubeDLRequest(cleanUrl).apply {
             addOption("--no-playlist")
-            addOption("--socket-timeout", "20")
+            addOption("--no-check-certificates")
+            addOption("--socket-timeout", "10")
+            addOption("--skip-download")
+            if (isYouTubeUrl(cleanUrl)) {
+                addOption("--extractor-args", "youtube:player_client=android,web")
+            }
             if (cookieFile != null && cookieFile.exists() && cookieFile.length() > 0L) {
                 addOption("--cookies", cookieFile.absolutePath)
             }
@@ -134,7 +143,8 @@ class PrismEngine(private val context: Context) {
             extractorKey = info.extractorKey ?: info.extractor,
             platformName = brand.name,
             videoQualities = videoQualities,
-            audioBitrates = audioBitrates
+            audioBitrates = audioBitrates,
+            isPreviewOnly = false
         )
     }
 
@@ -144,8 +154,10 @@ class PrismEngine(private val context: Context) {
         includeAudio: Boolean,
         titleHint: String,
         cookieFile: File?,
+        customTreeUri: String?,
+        customFolderLabel: String?,
         processId: String,
-        onProgress: (Float, Long) -> Unit
+        onProgress: (DownloadProgressSnapshot) -> Unit
     ): PublishedMediaFile = withContext(Dispatchers.IO) {
         PrismApplication.instance.awaitEngineReady().getOrThrow()
 
@@ -157,7 +169,14 @@ class PrismEngine(private val context: Context) {
         try {
             val request = YoutubeDLRequest(url).apply {
                 addOption("--no-playlist")
+                addOption("--no-check-certificates")
+                addOption("--socket-timeout", "10")
                 addOption("--newline")
+                if (isYouTubeUrl(url)) {
+                    addOption("--extractor-args", "youtube:player_client=android,web")
+                }
+                applyNetworkAdaptiveSpeedOptions(this)
+
                 if (cookieFile != null && cookieFile.exists() && cookieFile.length() > 0L) {
                     addOption("--cookies", cookieFile.absolutePath)
                 }
@@ -169,6 +188,7 @@ class PrismEngine(private val context: Context) {
                         "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best"
                     }
                     addOption("-f", formatSelector)
+                    // Fast stream-copy remuxing without slow video re-encoding
                     addOption("--merge-output-format", "mp4")
                 } else {
                     val mutedSelector = if (maxHeight > 0) {
@@ -178,15 +198,22 @@ class PrismEngine(private val context: Context) {
                     }
                     addOption("-f", mutedSelector)
                     addOption("--remux-video", "mp4")
-                    addOption("--postprocessor-args", "ffmpeg:-an")
+                    addOption("--postprocessor-args", "ffmpeg:-an -c:v copy")
                 }
 
                 addOption("-o", File(stagingDir, "video_out.%(ext)s").absolutePath)
             }
 
-            YoutubeDL.getInstance().execute(request, processId) { progress, eta, _ ->
-                if (progress >= 0f) {
-                    onProgress(progress.coerceIn(0f, 100f), eta)
+            YoutubeDL.getInstance().execute(request, processId) { progress, eta, line ->
+                val speed = parseSpeedLabel(line)
+                if (progress >= 0f || speed.isNotEmpty()) {
+                    onProgress(
+                        DownloadProgressSnapshot(
+                            percent = progress.coerceIn(0f, 100f),
+                            etaSeconds = eta,
+                            speedLabel = speed
+                        )
+                    )
                 }
             }
 
@@ -207,7 +234,9 @@ class PrismEngine(private val context: Context) {
                 context = appContext,
                 sourceFile = outputFile,
                 desiredFileName = finalName,
-                mimeType = mimeType
+                mimeType = mimeType,
+                customTreeUri = customTreeUri,
+                customFolderLabel = customFolderLabel
             )
         } catch (e: YoutubeDL.CanceledException) {
             throw CancellationException("Download canceled")
@@ -228,8 +257,10 @@ class PrismEngine(private val context: Context) {
         embedCoverArt: Boolean,
         titleHint: String,
         cookieFile: File?,
+        customTreeUri: String?,
+        customFolderLabel: String?,
         processId: String,
-        onProgress: (Float, Long) -> Unit
+        onProgress: (DownloadProgressSnapshot) -> Unit
     ): PublishedMediaFile = withContext(Dispatchers.IO) {
         PrismApplication.instance.awaitEngineReady().getOrThrow()
 
@@ -241,7 +272,14 @@ class PrismEngine(private val context: Context) {
         try {
             val request = YoutubeDLRequest(url).apply {
                 addOption("--no-playlist")
+                addOption("--no-check-certificates")
+                addOption("--socket-timeout", "10")
                 addOption("--newline")
+                if (isYouTubeUrl(url)) {
+                    addOption("--extractor-args", "youtube:player_client=android,web")
+                }
+                applyNetworkAdaptiveSpeedOptions(this)
+
                 if (cookieFile != null && cookieFile.exists() && cookieFile.length() > 0L) {
                     addOption("--cookies", cookieFile.absolutePath)
                 }
@@ -257,9 +295,16 @@ class PrismEngine(private val context: Context) {
                 addOption("-o", File(stagingDir, "audio_out.%(ext)s").absolutePath)
             }
 
-            YoutubeDL.getInstance().execute(request, processId) { progress, eta, _ ->
-                if (progress >= 0f) {
-                    onProgress(progress.coerceIn(0f, 100f), eta)
+            YoutubeDL.getInstance().execute(request, processId) { progress, eta, line ->
+                val speed = parseSpeedLabel(line)
+                if (progress >= 0f || speed.isNotEmpty()) {
+                    onProgress(
+                        DownloadProgressSnapshot(
+                            percent = progress.coerceIn(0f, 100f),
+                            etaSeconds = eta,
+                            speedLabel = speed
+                        )
+                    )
                 }
             }
 
@@ -276,7 +321,9 @@ class PrismEngine(private val context: Context) {
                 context = appContext,
                 sourceFile = outputFile,
                 desiredFileName = finalName,
-                mimeType = "audio/mpeg"
+                mimeType = "audio/mpeg",
+                customTreeUri = customTreeUri,
+                customFolderLabel = customFolderLabel
             )
         } catch (e: YoutubeDL.CanceledException) {
             throw CancellationException("Download canceled")
@@ -297,7 +344,7 @@ class PrismEngine(private val context: Context) {
     ): PublishedMediaFile = withContext(Dispatchers.IO) {
         val request = Request.Builder()
             .url(thumbnailUrl)
-            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36")
+            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/128.0.0.0 Mobile Safari/537.36")
             .build()
 
         val rawBytes = httpClient.newCall(request).execute().use { response ->
@@ -307,22 +354,21 @@ class PrismEngine(private val context: Context) {
             response.body?.bytes() ?: throw PrismMediaException(MediaErrorType.GENERAL, "Cover image was empty.")
         }
 
-        // Convert WebP or arbitrary bitmap cleanly to high-quality JPEG so every gallery and editor opens it
         val bitmap = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
-        val (finalBytes, ext, mime) = if (bitmap != null) {
+        val finalBytes = if (bitmap != null) {
             val out = ByteArrayOutputStream()
             bitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)
-            Triple(out.toByteArray(), "jpg", "image/jpeg")
+            out.toByteArray()
         } else {
-            Triple(rawBytes, "jpg", "image/jpeg")
+            rawBytes
         }
 
         val cleanBase = FormatUtils.sanitizeFileName(titleHint)
         MediaStorageHelper.publishBytesToPictures(
             context = appContext,
             bytes = finalBytes,
-            desiredFileName = "${cleanBase}_cover.$ext",
-            mimeType = mime
+            desiredFileName = "${cleanBase}_cover.jpg",
+            mimeType = "image/jpeg"
         )
     }
 
@@ -344,12 +390,17 @@ class PrismEngine(private val context: Context) {
 
             val request = YoutubeDLRequest(url).apply {
                 addOption("--no-playlist")
+                addOption("--no-check-certificates")
+                addOption("--socket-timeout", "10")
                 addOption("--skip-download")
                 addOption("--write-info-json")
                 addOption("--write-subs")
                 addOption("--write-auto-subs")
                 addOption("--sub-format", "vtt")
                 addOption("--sub-langs", targetLangSelector)
+                if (isYouTubeUrl(url)) {
+                    addOption("--extractor-args", "youtube:player_client=android,web")
+                }
                 if (cookieFile != null && cookieFile.exists() && cookieFile.length() > 0L) {
                     addOption("--cookies", cookieFile.absolutePath)
                 }
@@ -369,16 +420,20 @@ class PrismEngine(private val context: Context) {
 
             var vttFile = findBestVttFile(stagingDir, preferredLanguageCode)
 
-            // If initial English/orig probe didn't match a non-English video that has captions, fetch the primary track
             if (vttFile == null && preferredLanguageCode == null && availableTracks.isNotEmpty()) {
                 val fallbackTrack = availableTracks.first()
                 val secondRequest = YoutubeDLRequest(url).apply {
                     addOption("--no-playlist")
+                    addOption("--no-check-certificates")
+                    addOption("--socket-timeout", "10")
                     addOption("--skip-download")
                     addOption("--write-subs")
                     addOption("--write-auto-subs")
                     addOption("--sub-format", "vtt")
                     addOption("--sub-langs", fallbackTrack.code)
+                    if (isYouTubeUrl(url)) {
+                        addOption("--extractor-args", "youtube:player_client=android,web")
+                    }
                     if (cookieFile != null && cookieFile.exists() && cookieFile.length() > 0L) {
                         addOption("--cookies", cookieFile.absolutePath)
                     }
@@ -415,69 +470,63 @@ class PrismEngine(private val context: Context) {
         }
     }
 
-    suspend fun transcribeWithByokAi(
+    /**
+     * 100% Free, Zero-API-Key Offline Transcription using open-source Vosk (vosk-model-small-en-in-0.4)
+     * and bundled FFmpeg converting audio to 16kHz mono 16-bit PCM WAV.
+     */
+    suspend fun transcribeOfflineWithVosk(
         url: String,
-        provider: TranscriptAiProvider,
-        apiKey: String,
         cookieFile: File?,
         processId: String,
-        onProgress: (Float) -> Unit
+        onStatus: (Float, String) -> Unit
     ): List<TranscriptCue> = withContext(Dispatchers.IO) {
-        val trimmedKey = apiKey.trim()
-        if (trimmedKey.isBlank()) {
-            throw PrismMediaException(
-                MediaErrorType.GENERAL,
-                "Add your free Groq or Gemini key in More → Transcript AI first."
-            )
-        }
-
         PrismApplication.instance.awaitEngineReady().getOrThrow()
 
-        val stagingDir = File(appContext.cacheDir, "ai_audio/$processId").apply {
+        // Step 1: Download compact Indian-English/Hinglish model once on demand (~36 MB)
+        val modelDir = VoskOfflineTranscriber.ensureModelDownloaded(appContext, onStatus)
+
+        // Step 2: Extract audio directly to 16kHz mono 16-bit PCM WAV using bundled FFmpeg
+        val stagingDir = File(appContext.cacheDir, "vosk_audio/$processId").apply {
             deleteRecursively()
             mkdirs()
         }
 
         try {
-            onProgress(8f)
+            onStatus(52f, "Extracting audio...")
             val request = YoutubeDLRequest(url).apply {
                 addOption("--no-playlist")
+                addOption("--no-check-certificates")
+                addOption("--socket-timeout", "10")
                 addOption("--newline")
+                if (isYouTubeUrl(url)) {
+                    addOption("--extractor-args", "youtube:player_client=android,web")
+                }
                 if (cookieFile != null && cookieFile.exists() && cookieFile.length() > 0L) {
                     addOption("--cookies", cookieFile.absolutePath)
                 }
                 addOption("-f", "bestaudio/best")
                 addOption("-x")
-                addOption("--audio-format", "mp3")
-                // Compact 16 kHz mono 48 kbps speech stream for fast upload
-                addOption("--postprocessor-args", "ffmpeg:-ac 1 -ar 16000 -b:a 48k")
+                addOption("--audio-format", "wav")
+                addOption("--postprocessor-args", "ffmpeg:-ar 16000 -ac 1 -c:a pcm_s16le")
                 addOption("-o", File(stagingDir, "speech.%(ext)s").absolutePath)
             }
 
             YoutubeDL.getInstance().execute(request, processId) { progress, _, _ ->
                 if (progress >= 0f) {
-                    onProgress((10f + progress * 0.55f).coerceIn(10f, 65f))
+                    val mapped = 52f + (progress / 100f) * 11f
+                    onStatus(mapped.coerceIn(52f, 63f), "Extracting audio • ${progress.toInt()}%")
                 }
             }
 
-            val audioFile = stagingDir.listFiles()
-                ?.firstOrNull { it.isFile && it.length() > 0L }
-                ?: throw PrismMediaException(MediaErrorType.GENERAL, "Couldn't prepare audio for transcription.")
-
-            if (audioFile.length() > 24L * 1024L * 1024L) {
-                throw PrismMediaException(
+            val wavFile = stagingDir.listFiles()
+                ?.firstOrNull { it.isFile && it.extension.equals("wav", ignoreCase = true) && it.length() > 64L }
+                ?: throw PrismMediaException(
                     MediaErrorType.GENERAL,
-                    "Clip is too long for free single-pass AI transcription (max ~65 minutes)."
+                    "Couldn't prepare audio track for offline transcription."
                 )
-            }
 
-            onProgress(75f)
-            val cues = when (provider) {
-                TranscriptAiProvider.GROQ -> requestGroqWhisper(audioFile, trimmedKey)
-                TranscriptAiProvider.GEMINI -> requestGeminiTranscript(audioFile, trimmedKey)
-            }
-            onProgress(100f)
-            cues
+            // Step 3: Run Vosk offline recognition locally on-device
+            VoskOfflineTranscriber.transcribeWavFile(wavFile, modelDir, onStatus)
         } catch (e: YoutubeDL.CanceledException) {
             throw CancellationException("Canceled")
         } catch (e: InterruptedException) {
@@ -487,113 +536,7 @@ class PrismEngine(private val context: Context) {
         }
     }
 
-    private fun requestGroqWhisper(audioFile: File, apiKey: String): List<TranscriptCue> {
-        val multipart = MultipartBody.Builder()
-            .setType(MultipartBody.FORM)
-            .addFormDataPart("model", "whisper-large-v3-turbo")
-            .addFormDataPart("response_format", "verbose_json")
-            .addFormDataPart(
-                "file",
-                audioFile.name,
-                audioFile.asRequestBody("audio/mpeg".toMediaType())
-            )
-            .build()
-
-        val httpRequest = Request.Builder()
-            .url("https://api.groq.com/openai/v1/audio/transcriptions")
-            .header("Authorization", "Bearer $apiKey")
-            .post(multipart)
-            .build()
-
-        httpClient.newCall(httpRequest).execute().use { response ->
-            val bodyText = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                throw PrismMediaException(
-                    MediaErrorType.GENERAL,
-                    "Transcript AI returned HTTP ${response.code}. Check your Groq API key in More."
-                )
-            }
-            val json = JSONObject(bodyText)
-            val segments = json.optJSONArray("segments")
-            if (segments != null && segments.length() > 0) {
-                val cues = mutableListOf<TranscriptCue>()
-                for (i in 0 until segments.length()) {
-                    val seg = segments.optJSONObject(i) ?: continue
-                    val startMs = (seg.optDouble("start", 0.0) * 1000.0).toLong()
-                    val endMs = (seg.optDouble("end", startMs / 1000.0 + 3.0) * 1000.0).toLong()
-                    val text = seg.optString("text").trim()
-                    if (text.isNotEmpty()) {
-                        cues.add(
-                            TranscriptCue(
-                                startMs = startMs,
-                                endMs = endMs.coerceAtLeast(startMs + 500L),
-                                timestampLabel = TranscriptParser.formatShortTimestamp(startMs),
-                                text = text
-                            )
-                        )
-                    }
-                }
-                if (cues.isNotEmpty()) return cues
-            }
-            val plain = json.optString("text").trim()
-            return TranscriptParser.parseTimestampedText(plain)
-        }
-    }
-
-    private fun requestGeminiTranscript(audioFile: File, apiKey: String): List<TranscriptCue> {
-        val base64Audio = Base64.getEncoder().encodeToString(audioFile.readBytes())
-        val payload = JSONObject().apply {
-            put(
-                "contents",
-                JSONArray().put(
-                    JSONObject().apply {
-                        put(
-                            "parts",
-                            JSONArray()
-                                .put(
-                                    JSONObject().put(
-                                        "text",
-                                        "Transcribe this audio accurately. Format every spoken sentence on its own line starting with [MM:SS] followed by the spoken words. Output only the transcript lines."
-                                    )
-                                )
-                                .put(
-                                    JSONObject().put(
-                                        "inline_data",
-                                        JSONObject()
-                                            .put("mime_type", "audio/mpeg")
-                                            .put("data", base64Audio)
-                                    )
-                                )
-                        )
-                    }
-                )
-            )
-        }
-
-        val httpRequest = Request.Builder()
-            .url("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey")
-            .post(payload.toString().toRequestBody("application/json".toMediaType()))
-            .build()
-
-        httpClient.newCall(httpRequest).execute().use { response ->
-            val bodyText = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                throw PrismMediaException(
-                    MediaErrorType.GENERAL,
-                    "Transcript AI returned HTTP ${response.code}. Check your Gemini API key in More."
-                )
-            }
-            val json = JSONObject(bodyText)
-            val text = json.optJSONArray("candidates")
-                ?.optJSONObject(0)
-                ?.optJSONObject("content")
-                ?.optJSONArray("parts")
-                ?.optJSONObject(0)
-                ?.optString("text")
-                .orEmpty()
-            return TranscriptParser.parseTimestampedText(text)
-        }
-    }
+    fun isOfflineModelReady(): Boolean = VoskOfflineTranscriber.isModelDownloaded(appContext)
 
     fun cancelProcess(processId: String): Boolean {
         val mainStopped = runCatching {
@@ -673,6 +616,59 @@ class PrismEngine(private val context: Context) {
 
             Color(primaryAdjusted) to Color(secondaryAdjusted)
         }.getOrNull()
+    }
+
+    private fun applyNetworkAdaptiveSpeedOptions(request: YoutubeDLRequest) {
+        val isUnmetered = isUnmeteredFastNetwork()
+        val concurrency = if (isUnmetered) 8 else 4
+        request.addOption("-N", concurrency.toString())
+
+        val aria2Binary = File(appContext.applicationInfo.nativeLibraryDir, "libaria2c.so")
+        if (aria2Binary.exists()) {
+            request.addOption("--downloader", "libaria2c.so")
+            request.addOption("--downloader-args", "aria2c:-x $concurrency -s $concurrency -k 1M")
+        }
+    }
+
+    private fun isUnmeteredFastNetwork(): Boolean {
+        return runCatching {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return@runCatching false
+            val network = cm.activeNetwork ?: return@runCatching false
+            val caps = cm.getNetworkCapabilities(network) ?: return@runCatching false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        }.getOrDefault(false)
+    }
+
+    private fun parseSpeedLabel(line: String): String {
+        if (line.isBlank()) return ""
+        ytdlpSpeedRegex.find(line)?.groupValues?.getOrNull(1)?.let { raw ->
+            return normalizeSpeedDisplay(raw)
+        }
+        aria2SpeedRegex.find(line)?.groupValues?.getOrNull(1)?.let { raw ->
+            return normalizeSpeedDisplay("$raw/s")
+        }
+        return ""
+    }
+
+    private fun normalizeSpeedDisplay(raw: String): String {
+        return raw
+            .replace(" ", "")
+            .replace("MiB", " MB")
+            .replace("KiB", " KB")
+            .replace("GiB", " GB")
+            .replace("MB", " MB")
+            .replace("KB", " KB")
+            .replace("GB", " GB")
+            .replace("  ", " ")
+            .trim()
+    }
+
+    private fun isYouTubeUrl(url: String): Boolean {
+        val lower = url.lowercase(Locale.US)
+        return lower.contains("youtube.com/") || lower.contains("youtu.be/")
     }
 
     private fun ensureReadableAccent(colorInt: Int): Int {
@@ -769,7 +765,6 @@ class PrismEngine(private val context: Context) {
 
         if (grouped.isNotEmpty()) return grouped
 
-        // Fallback when extractor returns a single combined HLS/direct stream without explicit format table
         val fallbackHeight = if (info.height > 0) normalizeStandardHeight(info.height) else 1080
         val fallbackSize = info.fileSize.takeIf { it > 0L } ?: info.fileSizeApproximate.takeIf { it > 0L }
         return listOf(
@@ -779,23 +774,12 @@ class PrismEngine(private val context: Context) {
                 sizeBytes = fallbackSize,
                 sizeText = fallbackSize?.let { FormatUtils.formatBytes(it) }
             ),
-            VideoQualityOption(
-                height = 720,
-                label = "720p",
-                sizeBytes = null,
-                sizeText = null
-            ),
-            VideoQualityOption(
-                height = 480,
-                label = "480p",
-                sizeBytes = null,
-                sizeText = null
-            )
+            VideoQualityOption(height = 720, label = "720p"),
+            VideoQualityOption(height = 480, label = "480p")
         ).distinctBy { it.height }
     }
 
     private fun normalizeStandardHeight(rawHeight: Int): Int {
-        // Vertical videos (e.g. 1080x1920 Reels/Shorts/TikTok) report height=1920, width=1080; keep actual height or clean label
         return when {
             rawHeight in 2000..2300 -> 2160
             rawHeight in 1350..1550 -> 1440
@@ -831,6 +815,7 @@ class PrismEngine(private val context: Context) {
                 file.isFile &&
                     !file.name.endsWith(".part") &&
                     !file.name.endsWith(".ytdl") &&
+                    !file.name.endsWith(".aria2") &&
                     !file.name.endsWith(".info.json") &&
                     !file.name.endsWith(".jpg") &&
                     !file.name.endsWith(".webp") &&
@@ -844,7 +829,6 @@ class PrismEngine(private val context: Context) {
             val json = JSONObject(infoJsonFile.readText(Charsets.UTF_8))
             val tracks = LinkedHashMap<String, SubtitleTrack>()
 
-            // 1. Manual subtitles first
             val manualObj = json.optJSONObject("subtitles")
             if (manualObj != null) {
                 val keys = manualObj.keys()
@@ -858,7 +842,6 @@ class PrismEngine(private val context: Context) {
                 }
             }
 
-            // 2. Automatic captions (prioritize original language + major clean languages without 150 machine translations)
             val autoObj = json.optJSONObject("automatic_captions")
             if (autoObj != null) {
                 val preferredAutoCodes = linkedSetOf<String>()
@@ -871,7 +854,6 @@ class PrismEngine(private val context: Context) {
                     allAutoKeys.add(keys.next())
                 }
 
-                // Always include *-orig tracks and common world languages if present
                 allAutoKeys.filter { it.endsWith("-orig", ignoreCase = true) }.forEach { preferredAutoCodes.add(it) }
                 val commonWorldLangs = listOf(
                     "en", "hi", "es", "fr", "de", "pt", "ar", "ja", "ko", "ru", "it", "id", "tr", "ur", "bn", "ta", "te", "mr", "zh-Hans", "zh"
@@ -922,7 +904,6 @@ class PrismEngine(private val context: Context) {
     }
 
     private fun extractLanguageCodeFromVttName(fileName: String, tracks: List<SubtitleTrack>): String? {
-        // caption.en.vtt -> en
         val parts = fileName.removeSuffix(".vtt").split('.')
         val rawCode = if (parts.size >= 2) parts.last() else null
         if (rawCode != null) {
@@ -947,7 +928,7 @@ class PrismEngine(private val context: Context) {
         val isStoryUrl = url.contains("/stories/", ignoreCase = true)
 
         return when {
-            raw.contains("drm") || raw.contains("widevine") || raw.contains("encrypted") && raw.contains("protected") -> {
+            raw.contains("drm") || raw.contains("widevine") || (raw.contains("encrypted") && raw.contains("protected")) -> {
                 PrismMediaException(
                     MediaErrorType.DRM_PROTECTED,
                     "This video uses DRM protection and cannot be downloaded.",
@@ -964,10 +945,10 @@ class PrismEngine(private val context: Context) {
                 raw.contains("rate-limit reached") ||
                 raw.contains("not available, rate-limit") ||
                 raw.contains("http error 401") ||
-                raw.contains("http error 403") && (url.contains("instagram.com", true) || url.contains("facebook.com", true) || url.contains("x.com", true)) -> {
+                (raw.contains("http error 403") && (url.contains("instagram.com", true) || url.contains("facebook.com", true) || url.contains("x.com", true))) -> {
                 PrismMediaException(
                     MediaErrorType.AUTH_REQUIRED,
-                    "This link needs an active session. Connect a local session cookie below to access it.",
+                    "This link needs an active session. Connect below to access it.",
                     error
                 )
             }

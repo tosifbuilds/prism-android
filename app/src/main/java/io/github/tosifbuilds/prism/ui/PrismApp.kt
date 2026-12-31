@@ -57,14 +57,12 @@ fun PrismApp(
         val glass = LocalPrismGlass.current
 
         Box(modifier = Modifier.fillMaxSize()) {
-            // 60fps Organic Multi-Layer Liquid Wave Backdrop
             LiquidWaveBackdrop(
                 primaryColor = uiState.primaryAccent,
                 secondaryColor = uiState.secondaryAccent,
                 isAccelerated = uiState.isWaveAccelerated
             )
 
-            // Active Tab Content
             Crossfade(
                 targetState = uiState.activeMainTab,
                 animationSpec = tween(240),
@@ -91,7 +89,7 @@ fun PrismApp(
                         onCopyTranscript = viewModel::postMessage,
                         onSaveTxt = viewModel::saveTranscriptTxt,
                         onSaveSrt = viewModel::saveTranscriptSrt,
-                        onRunByokTranscript = viewModel::runByokTranscriptFallback
+                        onGenerateOfflineTranscript = viewModel::generateOfflineTranscript
                     )
 
                     MainTab.SAVED -> SavedScreen(
@@ -110,15 +108,14 @@ fun PrismApp(
                         onUpdateEngine = viewModel::updateExtractionEngine,
                         onToggleTheme = viewModel::toggleTheme,
                         onToggleAutoExtract = viewModel::setAutoExtractOnPaste,
-                        onToggleUseCookies = viewModel::setUseSessionCookies,
                         onConnectCookies = { viewModel.openCookieConnectDialog() },
                         onClearCookies = viewModel::clearLocalCookies,
-                        onSaveTranscriptAi = viewModel::saveTranscriptAiSettings
+                        onPickCustomFolder = viewModel::setCustomDownloadFolder,
+                        onResetFolder = viewModel::resetDownloadFolder
                     )
                 }
             }
 
-            // Floating Snackbar above Bottom Navigation Bar
             SnackbarHost(
                 hostState = snackbarHostState,
                 modifier = Modifier
@@ -134,7 +131,6 @@ fun PrismApp(
                 )
             }
 
-            // Floating Frosted-Glass Bottom Navigation Bar
             FloatingGlassBottomBar(
                 activeTab = uiState.activeMainTab,
                 savedCount = uiState.savedItems.size,
@@ -144,7 +140,6 @@ fun PrismApp(
                 modifier = Modifier.align(Alignment.BottomCenter)
             )
 
-            // Optional In-App Local Cookie WebView Bridge
             if (uiState.showCookieWebView) {
                 CookieWebViewDialog(
                     initialUrl = uiState.cookieWebViewUrl,

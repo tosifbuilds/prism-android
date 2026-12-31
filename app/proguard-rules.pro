@@ -9,6 +9,13 @@
 -dontwarn java.beans.**
 -dontwarn org.w3c.dom.bootstrap.**
 
+# Keep Vosk offline speech engine and JNA bindings
+-keep class org.vosk.** { *; }
+-dontwarn org.vosk.**
+-keep class com.sun.jna.** { *; }
+-keepclassmembers class * extends com.sun.jna.** { public *; }
+-dontwarn java.awt.**
+
 # OkHttp / Okio optional platform warnings
 -dontwarn okhttp3.**
 -dontwarn okio.**

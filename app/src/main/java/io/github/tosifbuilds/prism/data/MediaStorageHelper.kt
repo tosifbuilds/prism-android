@@ -7,8 +7,10 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
+import androidx.documentfile.provider.DocumentFile
 import io.github.tosifbuilds.prism.model.SavedItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -30,14 +32,53 @@ object MediaStorageHelper {
     private const val DOWNLOADS_SUBFOLDER = "Prism"
     private const val PICTURES_SUBFOLDER = "Prism"
 
+    fun formatTreeUriLabel(treeUri: Uri): String {
+        val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull().orEmpty()
+        return when {
+            docId.startsWith("primary:") -> {
+                val rel = docId.removePrefix("primary:").trim('/')
+                if (rel.isEmpty()) "/Internal Storage" else "/$rel"
+            }
+            docId.contains(":") -> {
+                val parts = docId.split(":", limit = 2)
+                val volume = parts[0].ifBlank { "Storage" }
+                val rel = parts.getOrNull(1).orEmpty().trim('/')
+                if (rel.isEmpty()) "/$volume" else "/$volume/$rel"
+            }
+            else -> {
+                val last = treeUri.lastPathSegment.orEmpty().substringAfter(':').trim('/')
+                if (last.isNotEmpty()) "/$last" else "/Downloads/Prism"
+            }
+        }
+    }
+
     suspend fun publishFileToDownloads(
         context: Context,
         sourceFile: File,
         desiredFileName: String,
-        mimeType: String
+        mimeType: String,
+        customTreeUri: String? = null,
+        customFolderLabel: String? = null
     ): PublishedMediaFile = withContext(Dispatchers.IO) {
         val sizeBytes = sourceFile.length()
 
+        // 1. Try user-selected SAF folder via DocumentFile if configured and writable
+        if (!customTreeUri.isNullOrBlank()) {
+            val safResult = runCatching {
+                publishViaSafTree(
+                    context = context,
+                    treeUri = Uri.parse(customTreeUri),
+                    folderLabel = customFolderLabel ?: formatTreeUriLabel(Uri.parse(customTreeUri)),
+                    sourceFile = sourceFile,
+                    desiredFileName = desiredFileName,
+                    mimeType = mimeType,
+                    sizeBytes = sizeBytes
+                )
+            }.getOrNull()
+            if (safResult != null) return@withContext safResult
+        }
+
+        // 2. Seamless fallback to default MediaStore Downloads/Prism
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
             val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/$DOWNLOADS_SUBFOLDER"
@@ -108,6 +149,44 @@ object MediaStorageHelper {
                 mimeType = mimeType
             )
         }
+    }
+
+    private fun publishViaSafTree(
+        context: Context,
+        treeUri: Uri,
+        folderLabel: String,
+        sourceFile: File,
+        desiredFileName: String,
+        mimeType: String,
+        sizeBytes: Long
+    ): PublishedMediaFile? {
+        val treeDoc = DocumentFile.fromTreeUri(context, treeUri) ?: return null
+        if (!treeDoc.exists() || !treeDoc.canWrite()) return null
+
+        val createdDoc = treeDoc.createFile(mimeType, desiredFileName) ?: return null
+        try {
+            context.contentResolver.openOutputStream(createdDoc.uri)?.use { out ->
+                FileInputStream(sourceFile).use { input ->
+                    input.copyTo(out, bufferSize = 64 * 1024)
+                }
+            } ?: run {
+                createdDoc.delete()
+                return null
+            }
+        } catch (e: Exception) {
+            runCatching { createdDoc.delete() }
+            return null
+        }
+
+        val resolvedName = createdDoc.name ?: desiredFileName
+        return PublishedMediaFile(
+            contentUri = createdDoc.uri.toString(),
+            filePath = null,
+            fileName = resolvedName,
+            displayPath = "$folderLabel/$resolvedName",
+            sizeBytes = sizeBytes,
+            mimeType = mimeType
+        )
     }
 
     suspend fun publishBytesToPictures(
@@ -186,7 +265,9 @@ object MediaStorageHelper {
         context: Context,
         desiredFileName: String,
         mimeType: String,
-        textContent: String
+        textContent: String,
+        customTreeUri: String? = null,
+        customFolderLabel: String? = null
     ): PublishedMediaFile = withContext(Dispatchers.IO) {
         val stagingDir = File(context.cacheDir, "text_export").apply { mkdirs() }
         val tempFile = File(stagingDir, desiredFileName)
@@ -196,7 +277,9 @@ object MediaStorageHelper {
                 context = context,
                 sourceFile = tempFile,
                 desiredFileName = desiredFileName,
-                mimeType = mimeType
+                mimeType = mimeType,
+                customTreeUri = customTreeUri,
+                customFolderLabel = customFolderLabel
             )
         } finally {
             runCatching { tempFile.delete() }
@@ -251,8 +334,12 @@ object MediaStorageHelper {
 
     suspend fun deleteSavedItemFile(context: Context, item: SavedItem) = withContext(Dispatchers.IO) {
         if (item.contentUri.startsWith("content://")) {
-            runCatching {
-                context.contentResolver.delete(Uri.parse(item.contentUri), null, null)
+            val uri = Uri.parse(item.contentUri)
+            val deletedViaDoc = runCatching {
+                DocumentFile.fromSingleUri(context, uri)?.delete() == true
+            }.getOrDefault(false)
+            if (!deletedViaDoc) {
+                runCatching { context.contentResolver.delete(uri, null, null) }
             }
         }
         item.filePath?.let { path ->

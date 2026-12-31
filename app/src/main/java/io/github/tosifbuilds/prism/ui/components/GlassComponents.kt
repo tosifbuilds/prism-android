@@ -112,7 +112,6 @@ fun GlassCard(
             .background(brush = fillBrush)
             .border(width = 1.dp, brush = specularBorderBrush, shape = shape)
     ) {
-        // Subtle 1dp top-edge inner specular sheen
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -309,6 +308,41 @@ private fun NavTabPill(
     }
 }
 
+private fun hasConfirmedAuthCookie(cookieManager: CookieManager, url: String?): Boolean {
+    if (url.isNullOrBlank()) return false
+    val lower = url.lowercase()
+
+    if (lower.contains("instagram.com")) {
+        val igCookie = runCatching { cookieManager.getCookie("https://www.instagram.com") }.getOrNull().orEmpty()
+        if (Regex("""(^|;\s*)sessionid=[^;\s]+""").containsMatchIn(igCookie)) return true
+    }
+    if (lower.contains("youtube.com") || lower.contains("google.com")) {
+        val ytCookie = runCatching { cookieManager.getCookie("https://www.youtube.com") }.getOrNull().orEmpty()
+        val gCookie = runCatching { cookieManager.getCookie("https://accounts.google.com") }.getOrNull().orEmpty()
+        val combined = "$ytCookie; $gCookie"
+        if (Regex("""(^|;\s*)(SID|__Secure-3PSID|SAPISID)=[^;\s]+""").containsMatchIn(combined) &&
+            !lower.contains("servicelogin") && !lower.contains("signin/identifier")
+        ) {
+            return true
+        }
+    }
+    if (lower.contains("facebook.com")) {
+        val fbCookie = runCatching { cookieManager.getCookie("https://www.facebook.com") }.getOrNull().orEmpty()
+        if (Regex("""(^|;\s*)c_user=[^;\s]+""").containsMatchIn(fbCookie) &&
+            Regex("""(^|;\s*)xs=[^;\s]+""").containsMatchIn(fbCookie)
+        ) return true
+    }
+    if (lower.contains("x.com") || lower.contains("twitter.com")) {
+        val xCookie = runCatching { cookieManager.getCookie("https://x.com") }.getOrNull().orEmpty()
+        if (Regex("""(^|;\s*)auth_token=[^;\s]+""").containsMatchIn(xCookie)) return true
+    }
+    if (lower.contains("tiktok.com")) {
+        val ttCookie = runCatching { cookieManager.getCookie("https://www.tiktok.com") }.getOrNull().orEmpty()
+        if (Regex("""(^|;\s*)sessionid=[^;\s]+""").containsMatchIn(ttCookie)) return true
+    }
+    return false
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun CookieWebViewDialog(
@@ -320,8 +354,14 @@ fun CookieWebViewDialog(
     val glass = LocalPrismGlass.current
     var currentUrl by remember(initialUrl) { mutableStateOf(initialUrl) }
     var isLoadingPage by remember { mutableStateOf(true) }
+    var autoExported by remember { mutableStateOf(false) }
     val visitedUrls = remember { mutableStateListOf(initialUrl) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    // Track whether the target platform was already logged in before opening (so reconnecting still lets user navigate)
+    val initialAlreadyAuthenticated = remember(initialUrl) {
+        hasConfirmedAuthCookie(CookieManager.getInstance(), initialUrl)
+    }
 
     val quickSites = remember {
         listOf(
@@ -331,6 +371,15 @@ fun CookieWebViewDialog(
             "X" to "https://x.com/i/flow/login",
             "TikTok" to "https://www.tiktok.com/login"
         )
+    }
+
+    fun tryAutoExport(cm: CookieManager, url: String?) {
+        if (autoExported) return
+        if (hasConfirmedAuthCookie(cm, url) && (!initialAlreadyAuthenticated || url != initialUrl)) {
+            autoExported = true
+            val snapshot = visitedUrls.toSet() + setOfNotNull(url, webViewRef?.url)
+            onSaveCookies(snapshot)
+        }
     }
 
     Dialog(
@@ -347,7 +396,6 @@ fun CookieWebViewDialog(
                     .statusBarsPadding()
                     .navigationBarsPadding()
             ) {
-                // Top Glass Header
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -369,7 +417,7 @@ fun CookieWebViewDialog(
                             .padding(horizontal = 8.dp)
                     ) {
                         Text(
-                            text = "Connect Session",
+                            text = "Sign in to connect",
                             style = MaterialTheme.typography.titleMedium,
                             color = glass.textPrimary
                         )
@@ -384,8 +432,11 @@ fun CookieWebViewDialog(
 
                     Button(
                         onClick = {
-                            val snapshot = visitedUrls.toSet() + setOfNotNull(webViewRef?.url)
-                            onSaveCookies(snapshot)
+                            if (!autoExported) {
+                                autoExported = true
+                                val snapshot = visitedUrls.toSet() + setOfNotNull(webViewRef?.url)
+                                onSaveCookies(snapshot)
+                            }
                         },
                         shape = RoundedCornerShape(16.dp),
                         colors = ButtonDefaults.buttonColors(
@@ -393,11 +444,10 @@ fun CookieWebViewDialog(
                             contentColor = Color.White
                         )
                     ) {
-                        Text("Save Session")
+                        Text("Done")
                     }
                 }
 
-                // Quick Site Switcher
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -459,13 +509,23 @@ fun CookieWebViewDialog(
                                     }
                                 }
 
+                                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                                    super.doUpdateVisitedHistory(view, url, isReload)
+                                    if (!url.isNullOrBlank()) {
+                                        currentUrl = url
+                                        visitedUrls.add(url)
+                                        tryAutoExport(cm, url)
+                                    }
+                                }
+
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     isLoadingPage = false
                                     if (!url.isNullOrBlank()) {
                                         currentUrl = url
                                         visitedUrls.add(url)
                                     }
-                                    runCatching { CookieManager.getInstance().flush() }
+                                    runCatching { cm.flush() }
+                                    tryAutoExport(cm, url)
                                 }
 
                                 override fun shouldOverrideUrlLoading(

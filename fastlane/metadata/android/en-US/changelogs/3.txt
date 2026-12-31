@@ -1,0 +1,7 @@
+Prism v1.0.0:
+- 100% free, zero-API-key offline transcription powered by Vosk (downloads a compact 36 MB Indian-English speech model on demand).
+- Instant link previews via parallel oEmbed / OpenGraph fetch with 15-link LRU caching and skeleton quality pills.
+- Network-adaptive high-speed downloads with aria2c, live speed readout, and fast stream-copy remuxing.
+- Editable download folder via Android Storage Access Framework (Change / Reset).
+- Sleek 1-line session cookie manager with automatic login detection and auto-close.
+- Lightweight ABI-split APKs (Prism.apk and Prism-arm32.apk) published directly on GitHub Releases.

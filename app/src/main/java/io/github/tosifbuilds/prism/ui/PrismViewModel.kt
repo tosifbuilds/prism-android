@@ -2,6 +2,7 @@ package io.github.tosifbuilds.prism.ui
 
 import android.app.Application
 import android.content.Context
+import android.net.Uri
 import androidx.compose.ui.graphics.Color
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -9,6 +10,7 @@ import io.github.tosifbuilds.prism.data.CookieBridge
 import io.github.tosifbuilds.prism.data.MediaStorageHelper
 import io.github.tosifbuilds.prism.data.PrismPreferences
 import io.github.tosifbuilds.prism.data.PublishedMediaFile
+import io.github.tosifbuilds.prism.engine.FastPreviewFetcher
 import io.github.tosifbuilds.prism.engine.PrismEngine
 import io.github.tosifbuilds.prism.engine.TranscriptParser
 import io.github.tosifbuilds.prism.model.AudioBitrateOption
@@ -24,7 +26,6 @@ import io.github.tosifbuilds.prism.model.SavedFilter
 import io.github.tosifbuilds.prism.model.SavedFormat
 import io.github.tosifbuilds.prism.model.SavedItem
 import io.github.tosifbuilds.prism.model.SubtitleTrack
-import io.github.tosifbuilds.prism.model.TranscriptAiProvider
 import io.github.tosifbuilds.prism.model.TranscriptCue
 import io.github.tosifbuilds.prism.model.VideoQualityOption
 import kotlinx.coroutines.CancellationException
@@ -63,11 +64,13 @@ data class PrismUiState(
     // Active download state
     val isDownloading: Boolean = false,
     val downloadProgress: Float = 0f,
+    val downloadSpeedLabel: String = "",
     val downloadStatusText: String = "",
 
     // Transcript (Text tab) state
     val isLoadingTranscript: Boolean = false,
     val transcriptProgress: Float = 0f,
+    val transcriptStatusText: String = "Preparing transcript...",
     val transcriptLoadedForUrl: String? = null,
     val transcriptCues: List<TranscriptCue> = emptyList(),
     val availableSubtitleTracks: List<SubtitleTrack> = emptyList(),
@@ -75,21 +78,21 @@ data class PrismUiState(
     val transcriptSearchQuery: String = "",
     val showTranscriptTimestamps: Boolean = true,
     val noEmbeddedCaptions: Boolean = false,
+    val isOfflineModelReady: Boolean = false,
     val transcriptError: String? = null,
 
     // Saved tab
     val savedItems: List<SavedItem> = emptyList(),
     val savedFilter: SavedFilter = SavedFilter.ALL,
 
-    // Preferences & Cookie Bridge & More tab
+    // Preferences, SAF Download Folder, Cookie Bridge & More tab
     val autoExtractOnPaste: Boolean = true,
+    val customDownloadTreeUri: String? = null,
+    val downloadFolderLabel: String = "/Downloads/Prism",
     val hasSavedCookies: Boolean = false,
     val useSessionCookies: Boolean = true,
     val showCookieWebView: Boolean = false,
     val cookieWebViewUrl: String = "https://www.instagram.com/accounts/login/",
-
-    val transcriptAiProvider: TranscriptAiProvider = TranscriptAiProvider.GROQ,
-    val transcriptAiApiKey: String = "",
 
     val engineVersion: String? = null,
     val isUpdatingEngine: Boolean = false,
@@ -114,9 +117,17 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
     private val preferences = PrismPreferences(appContext)
     private val engine = PrismEngine(appContext)
 
+    // In-memory LRU cache (last 15 links) for 0ms repeat link loading
+    private val metadataCache = object : LinkedHashMap<String, MediaMetadata>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, MediaMetadata>?): Boolean {
+            return size > 15
+        }
+    }
+
     private val _uiState = MutableStateFlow(
         PrismUiState(
-            hasSavedCookies = CookieBridge.hasSavedCookies(appContext)
+            hasSavedCookies = CookieBridge.hasSavedCookies(appContext),
+            isOfflineModelReady = engine.isOfflineModelReady()
         )
     )
     val uiState: StateFlow<PrismUiState> = _uiState.asStateFlow()
@@ -137,10 +148,11 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                         isDarkTheme = stored.isDarkTheme,
                         autoExtractOnPaste = stored.autoExtractOnPaste,
                         useSessionCookies = stored.useSessionCookies,
-                        transcriptAiProvider = stored.transcriptAiProvider,
-                        transcriptAiApiKey = stored.transcriptAiApiKey,
+                        customDownloadTreeUri = stored.customDownloadTreeUri,
+                        downloadFolderLabel = stored.customDownloadFolderLabel,
                         savedItems = stored.savedItems,
-                        hasSavedCookies = CookieBridge.hasSavedCookies(appContext)
+                        hasSavedCookies = CookieBridge.hasSavedCookies(appContext),
+                        isOfflineModelReady = engine.isOfflineModelReady()
                     )
                 }
             }
@@ -193,7 +205,7 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
             fetchMetadataForCurrentUrl(candidateUrl)
         } else if (looksLikeKeyboardPaste && _uiState.value.autoExtractOnPaste) {
             autoPasteDebounceJob = viewModelScope.launch {
-                delay(350L)
+                delay(280L)
                 fetchMetadataForCurrentUrl(candidateUrl)
             }
         }
@@ -253,8 +265,51 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
         fetchJob?.cancel()
         transcriptJob?.cancel()
 
+        val normalizedKey = targetUrl.trim()
+
+        // 0ms Instant LRU Cache Hit
+        val cached = synchronized(metadataCache) { metadataCache[normalizedKey] }
+        if (cached != null && !cached.isPreviewOnly) {
+            val cachedBrand = PlatformDetector.detect(normalizedKey, cached.extractorKey)
+            val defaultVideo = cached.videoQualities.firstOrNull { it.height == 1080 }
+                ?: cached.videoQualities.firstOrNull { it.height <= 1080 }
+                ?: cached.videoQualities.firstOrNull()
+            val defaultAudio = cached.audioBitrates.firstOrNull { it.kbps == 320 }
+                ?: cached.audioBitrates.firstOrNull()
+
+            _uiState.update {
+                it.copy(
+                    isFetchingMetadata = false,
+                    metadata = cached,
+                    platformBrand = cachedBrand,
+                    selectedVideoQuality = defaultVideo,
+                    selectedAudioBitrate = defaultAudio,
+                    errorMessage = null,
+                    errorNeedsCookie = false,
+                    transcriptLoadedForUrl = null,
+                    transcriptCues = emptyList(),
+                    availableSubtitleTracks = emptyList(),
+                    selectedSubtitleCode = null,
+                    noEmbeddedCaptions = false,
+                    transcriptError = null
+                )
+            }
+            if (!cachedBrand.isPresetPlatform && !cached.thumbnailUrl.isNullOrBlank()) {
+                viewModelScope.launch {
+                    val palette = engine.extractThumbnailPalette(cached.thumbnailUrl)
+                    if (palette != null && _uiState.value.metadata?.url == normalizedKey) {
+                        _uiState.update { it.copy(customPaletteColors = palette) }
+                    }
+                }
+            }
+            if (_uiState.value.selectedMediaTab == MediaTab.TEXT) {
+                loadLayer1Transcript(preferredLanguage = null)
+            }
+            return
+        }
+
         fetchJob = viewModelScope.launch {
-            val initialBrand = PlatformDetector.detect(targetUrl)
+            val initialBrand = PlatformDetector.detect(normalizedKey)
             _uiState.update {
                 it.copy(
                     isFetchingMetadata = true,
@@ -262,7 +317,7 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                     customPaletteColors = null,
                     errorMessage = null,
                     errorNeedsCookie = false,
-                    metadata = if (it.metadata?.url == targetUrl) it.metadata else null,
+                    metadata = if (it.metadata?.url == normalizedKey) it.metadata else null,
                     transcriptLoadedForUrl = null,
                     transcriptCues = emptyList(),
                     availableSubtitleTracks = emptyList(),
@@ -272,12 +327,45 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
 
+            // Stage 1: Instant Preview (<800ms) in parallel via oEmbed / OpenGraph
+            val previewJob = launch {
+                val preview = FastPreviewFetcher.fetchInstantPreview(normalizedKey) ?: return@launch
+                val previewBrand = PlatformDetector.detect(normalizedKey, preview.extractorKey)
+                var appliedPreview = false
+                _uiState.update { state ->
+                    // Never overwrite full Stage-2 formats if they already arrived
+                    val current = state.metadata
+                    if (current != null && current.url == normalizedKey && !current.isPreviewOnly) {
+                        state
+                    } else {
+                        appliedPreview = true
+                        state.copy(
+                            metadata = preview,
+                            platformBrand = previewBrand
+                        )
+                    }
+                }
+                if (appliedPreview && !previewBrand.isPresetPlatform && !preview.thumbnailUrl.isNullOrBlank()) {
+                    val palette = engine.extractThumbnailPalette(preview.thumbnailUrl)
+                    if (palette != null && _uiState.value.metadata?.url == normalizedKey) {
+                        _uiState.update { it.copy(customPaletteColors = palette) }
+                    }
+                }
+            }
+
+            // Stage 2: Fast concurrent yt-dlp full format resolution
             try {
                 val meta = engine.fetchMetadata(
-                    url = targetUrl,
+                    url = normalizedKey,
                     cookieFile = resolveActiveCookieFile()
                 )
-                val refinedBrand = PlatformDetector.detect(targetUrl, meta.extractorKey)
+                previewJob.cancel()
+
+                synchronized(metadataCache) {
+                    metadataCache[normalizedKey] = meta
+                }
+
+                val refinedBrand = PlatformDetector.detect(normalizedKey, meta.extractorKey)
                 val defaultVideo = meta.videoQualities.firstOrNull { it.height == 1080 }
                     ?: meta.videoQualities.firstOrNull { it.height <= 1080 }
                     ?: meta.videoQualities.firstOrNull()
@@ -296,23 +384,23 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
 
-                // Worldwide 1,000+ site Palette extraction from video thumbnail
                 if (!refinedBrand.isPresetPlatform && !meta.thumbnailUrl.isNullOrBlank()) {
                     launch {
                         val extractedPalette = engine.extractThumbnailPalette(meta.thumbnailUrl)
-                        if (extractedPalette != null && _uiState.value.metadata?.url == targetUrl) {
+                        if (extractedPalette != null && _uiState.value.metadata?.url == normalizedKey) {
                             _uiState.update { it.copy(customPaletteColors = extractedPalette) }
                         }
                     }
                 }
 
-                // If user is already viewing Text tab, load transcript immediately
                 if (_uiState.value.selectedMediaTab == MediaTab.TEXT) {
                     loadLayer1Transcript(preferredLanguage = null)
                 }
             } catch (e: CancellationException) {
+                previewJob.cancel()
                 _uiState.update { it.copy(isFetchingMetadata = false) }
             } catch (e: PrismMediaException) {
+                previewJob.cancel()
                 _uiState.update {
                     it.copy(
                         isFetchingMetadata = false,
@@ -321,6 +409,7 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             } catch (e: Exception) {
+                previewJob.cancel()
                 _uiState.update {
                     it.copy(
                         isFetchingMetadata = false,
@@ -334,7 +423,7 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
     fun selectMediaTab(tab: MediaTab) {
         _uiState.update { it.copy(selectedMediaTab = tab) }
         val meta = _uiState.value.metadata
-        if (tab == MediaTab.TEXT && meta != null &&
+        if (tab == MediaTab.TEXT && meta != null && !meta.isPreviewOnly &&
             _uiState.value.transcriptLoadedForUrl != meta.url &&
             !_uiState.value.isLoadingTranscript
         ) {
@@ -361,7 +450,7 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
     fun startPrimaryDownload() {
         val state = _uiState.value
         val meta = state.metadata ?: return
-        if (state.isDownloading) return
+        if (state.isDownloading || meta.isPreviewOnly) return
 
         when (state.selectedMediaTab) {
             MediaTab.VIDEO -> startVideoDownload(meta)
@@ -372,8 +461,11 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun startVideoDownload(meta: MediaMetadata) {
-        val quality = _uiState.value.selectedVideoQuality ?: meta.videoQualities.firstOrNull()
-        val includeAudio = _uiState.value.includeAudioInVideo
+        val stateSnapshot = _uiState.value
+        val quality = stateSnapshot.selectedVideoQuality ?: meta.videoQualities.firstOrNull()
+        val includeAudio = stateSnapshot.includeAudioInVideo
+        val customTreeUri = stateSnapshot.customDownloadTreeUri
+        val folderLabel = stateSnapshot.downloadFolderLabel
         val pid = "vid_${UUID.randomUUID().toString().take(8)}"
         activeProcessId = pid
 
@@ -383,6 +475,7 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     isDownloading = true,
                     downloadProgress = 2f,
+                    downloadSpeedLabel = "",
                     downloadStatusText = "Downloading ${quality?.label ?: "video"}..."
                 )
             }
@@ -393,12 +486,26 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                     includeAudio = includeAudio,
                     titleHint = meta.title,
                     cookieFile = resolveActiveCookieFile(),
+                    customTreeUri = customTreeUri,
+                    customFolderLabel = folderLabel,
                     processId = pid,
-                    onProgress = { pct, _ ->
+                    onProgress = { snap ->
                         _uiState.update { state ->
+                            val pct = if (snap.percent > 0f) {
+                                snap.percent.coerceAtLeast(state.downloadProgress.coerceAtMost(98f))
+                            } else {
+                                state.downloadProgress
+                            }
+                            val speed = snap.speedLabel.ifEmpty { state.downloadSpeedLabel }
+                            val baseLabel = if (pct >= 99f) {
+                                "Finishing MP4..."
+                            } else {
+                                "Downloading ${quality?.label ?: "video"} • ${pct.toInt()}%"
+                            }
                             state.copy(
-                                downloadProgress = pct.coerceAtLeast(state.downloadProgress.coerceAtMost(98f)),
-                                downloadStatusText = if (pct >= 99f) "Finishing MP4..." else "Downloading ${quality?.label ?: "video"} • ${pct.toInt()}%"
+                                downloadProgress = pct,
+                                downloadSpeedLabel = speed,
+                                downloadStatusText = baseLabel
                             )
                         }
                     }
@@ -412,18 +519,19 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         isDownloading = false,
                         downloadProgress = 0f,
+                        downloadSpeedLabel = "",
                         downloadStatusText = ""
                     )
                 }
-                postMessage("Saved to Downloads/Prism")
+                postMessage("Saved to $folderLabel")
             } catch (e: CancellationException) {
                 _uiState.update {
-                    it.copy(isDownloading = false, downloadProgress = 0f, downloadStatusText = "")
+                    it.copy(isDownloading = false, downloadProgress = 0f, downloadSpeedLabel = "", downloadStatusText = "")
                 }
                 postMessage("Download canceled")
             } catch (e: Exception) {
                 _uiState.update {
-                    it.copy(isDownloading = false, downloadProgress = 0f, downloadStatusText = "")
+                    it.copy(isDownloading = false, downloadProgress = 0f, downloadSpeedLabel = "", downloadStatusText = "")
                 }
                 postMessage(e.message ?: "Download failed")
             } finally {
@@ -433,8 +541,11 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun startAudioDownload(meta: MediaMetadata) {
-        val bitrate = _uiState.value.selectedAudioBitrate ?: meta.audioBitrates.firstOrNull()
-        val embedCover = _uiState.value.embedCoverArtInAudio
+        val stateSnapshot = _uiState.value
+        val bitrate = stateSnapshot.selectedAudioBitrate ?: meta.audioBitrates.firstOrNull()
+        val embedCover = stateSnapshot.embedCoverArtInAudio
+        val customTreeUri = stateSnapshot.customDownloadTreeUri
+        val folderLabel = stateSnapshot.downloadFolderLabel
         val pid = "aud_${UUID.randomUUID().toString().take(8)}"
         activeProcessId = pid
 
@@ -444,6 +555,7 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     isDownloading = true,
                     downloadProgress = 3f,
+                    downloadSpeedLabel = "",
                     downloadStatusText = "Extracting ${bitrate?.label ?: "MP3"}..."
                 )
             }
@@ -454,29 +566,48 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                     embedCoverArt = embedCover,
                     titleHint = meta.title,
                     cookieFile = resolveActiveCookieFile(),
+                    customTreeUri = customTreeUri,
+                    customFolderLabel = folderLabel,
                     processId = pid,
-                    onProgress = { pct, _ ->
+                    onProgress = { snap ->
                         _uiState.update { state ->
+                            val pct = if (snap.percent > 0f) {
+                                snap.percent.coerceAtLeast(state.downloadProgress.coerceAtMost(98f))
+                            } else {
+                                state.downloadProgress
+                            }
+                            val speed = snap.speedLabel.ifEmpty { state.downloadSpeedLabel }
+                            val baseLabel = if (pct >= 98f) {
+                                "Encoding MP3..."
+                            } else {
+                                "Extracting ${bitrate?.label ?: "MP3"} • ${pct.toInt()}%"
+                            }
                             state.copy(
-                                downloadProgress = pct.coerceAtLeast(state.downloadProgress.coerceAtMost(98f)),
-                                downloadStatusText = if (pct >= 98f) "Encoding MP3..." else "Extracting ${bitrate?.label ?: "MP3"} • ${pct.toInt()}%"
+                                downloadProgress = pct,
+                                downloadSpeedLabel = speed,
+                                downloadStatusText = baseLabel
                             )
                         }
                     }
                 )
                 recordSavedDownload(meta, SavedFormat.MP3, bitrate?.label ?: "320 kbps", published)
                 _uiState.update {
-                    it.copy(isDownloading = false, downloadProgress = 0f, downloadStatusText = "")
+                    it.copy(
+                        isDownloading = false,
+                        downloadProgress = 0f,
+                        downloadSpeedLabel = "",
+                        downloadStatusText = ""
+                    )
                 }
-                postMessage("Saved MP3 to Downloads/Prism")
+                postMessage("Saved MP3 to $folderLabel")
             } catch (e: CancellationException) {
                 _uiState.update {
-                    it.copy(isDownloading = false, downloadProgress = 0f, downloadStatusText = "")
+                    it.copy(isDownloading = false, downloadProgress = 0f, downloadSpeedLabel = "", downloadStatusText = "")
                 }
                 postMessage("Canceled")
             } catch (e: Exception) {
                 _uiState.update {
-                    it.copy(isDownloading = false, downloadProgress = 0f, downloadStatusText = "")
+                    it.copy(isDownloading = false, downloadProgress = 0f, downloadSpeedLabel = "", downloadStatusText = "")
                 }
                 postMessage(e.message ?: "Audio extraction failed")
             } finally {
@@ -498,7 +629,8 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     isDownloading = true,
-                    downloadProgress = 35f,
+                    downloadProgress = 45f,
+                    downloadSpeedLabel = "",
                     downloadStatusText = "Saving HD cover..."
                 )
             }
@@ -514,16 +646,16 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                     published = published
                 )
                 _uiState.update {
-                    it.copy(isDownloading = false, downloadProgress = 0f, downloadStatusText = "")
+                    it.copy(isDownloading = false, downloadProgress = 0f, downloadSpeedLabel = "", downloadStatusText = "")
                 }
-                postMessage("Saved cover to Pictures/Prism")
+                postMessage("Saved cover to /Pictures/Prism")
             } catch (e: CancellationException) {
                 _uiState.update {
-                    it.copy(isDownloading = false, downloadProgress = 0f, downloadStatusText = "")
+                    it.copy(isDownloading = false, downloadProgress = 0f, downloadSpeedLabel = "", downloadStatusText = "")
                 }
             } catch (e: Exception) {
                 _uiState.update {
-                    it.copy(isDownloading = false, downloadProgress = 0f, downloadStatusText = "")
+                    it.copy(isDownloading = false, downloadProgress = 0f, downloadSpeedLabel = "", downloadStatusText = "")
                 }
                 postMessage(e.message ?: "Couldn't save cover")
             }
@@ -546,7 +678,9 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                 isFetchingMetadata = false,
                 isLoadingTranscript = false,
                 downloadProgress = 0f,
+                downloadSpeedLabel = "",
                 transcriptProgress = 0f,
+                transcriptStatusText = "Preparing transcript...",
                 downloadStatusText = ""
             )
         }
@@ -562,10 +696,12 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     isLoadingTranscript = true,
-                    transcriptProgress = 20f,
+                    transcriptProgress = 18f,
+                    transcriptStatusText = "Checking built-in captions...",
                     transcriptError = null,
                     noEmbeddedCaptions = false,
-                    selectedSubtitleCode = preferredLanguage ?: it.selectedSubtitleCode
+                    selectedSubtitleCode = preferredLanguage ?: it.selectedSubtitleCode,
+                    isOfflineModelReady = engine.isOfflineModelReady()
                 )
             }
             try {
@@ -584,7 +720,8 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                         availableSubtitleTracks = result.availableTracks.ifEmpty { state.availableSubtitleTracks },
                         selectedSubtitleCode = result.activeLanguageCode ?: preferredLanguage,
                         noEmbeddedCaptions = result.cues.isEmpty(),
-                        transcriptError = null
+                        transcriptError = null,
+                        isOfflineModelReady = engine.isOfflineModelReady()
                     )
                 }
             } catch (e: CancellationException) {
@@ -598,7 +735,8 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                         transcriptProgress = 0f,
                         transcriptLoadedForUrl = meta.url,
                         noEmbeddedCaptions = it.transcriptCues.isEmpty(),
-                        transcriptError = e.message
+                        transcriptError = e.message,
+                        isOfflineModelReady = engine.isOfflineModelReady()
                     )
                 }
             } finally {
@@ -607,16 +745,9 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun runByokTranscriptFallback() {
-        val state = _uiState.value
-        val meta = state.metadata ?: return
-        if (state.transcriptAiApiKey.isBlank()) {
-            _uiState.update { it.copy(activeMainTab = MainTab.MORE) }
-            postMessage("Add your free Groq or Gemini key in Transcript AI")
-            return
-        }
-
-        val pid = "ai_${UUID.randomUUID().toString().take(8)}"
+    fun generateOfflineTranscript() {
+        val meta = _uiState.value.metadata ?: return
+        val pid = "vosk_${UUID.randomUUID().toString().take(8)}"
         activeProcessId = pid
 
         transcriptJob?.cancel()
@@ -624,19 +755,27 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     isLoadingTranscript = true,
-                    transcriptProgress = 5f,
+                    transcriptProgress = 2f,
+                    transcriptStatusText = if (engine.isOfflineModelReady()) {
+                        "Extracting audio..."
+                    } else {
+                        "Downloading offline speech pack..."
+                    },
                     transcriptError = null
                 )
             }
             try {
-                val cues = engine.transcribeWithByokAi(
+                val cues = engine.transcribeOfflineWithVosk(
                     url = meta.url,
-                    provider = state.transcriptAiProvider,
-                    apiKey = state.transcriptAiApiKey,
                     cookieFile = resolveActiveCookieFile(),
                     processId = pid,
-                    onProgress = { pct ->
-                        _uiState.update { s -> s.copy(transcriptProgress = pct) }
+                    onStatus = { pct, label ->
+                        _uiState.update { s ->
+                            s.copy(
+                                transcriptProgress = pct.coerceIn(0f, 100f),
+                                transcriptStatusText = label
+                            )
+                        }
                     }
                 )
                 _uiState.update {
@@ -646,7 +785,8 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                         transcriptLoadedForUrl = meta.url,
                         transcriptCues = cues,
                         noEmbeddedCaptions = cues.isEmpty(),
-                        transcriptError = if (cues.isEmpty()) "No speech detected in this clip." else null
+                        isOfflineModelReady = engine.isOfflineModelReady(),
+                        transcriptError = if (cues.isEmpty()) "No clear speech detected in this clip." else null
                     )
                 }
             } catch (e: CancellationException) {
@@ -659,7 +799,8 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         isLoadingTranscript = false,
                         transcriptProgress = 0f,
-                        transcriptError = e.message ?: "Transcription failed."
+                        isOfflineModelReady = engine.isOfflineModelReady(),
+                        transcriptError = e.message ?: "Offline transcription failed."
                     )
                 }
             } finally {
@@ -674,12 +815,6 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleTranscriptTimestamps() {
         _uiState.update { it.copy(showTranscriptTimestamps = !it.showTranscriptTimestamps) }
-    }
-
-    fun getFormattedTranscriptForCopy(): String {
-        val state = _uiState.value
-        val filtered = filterCues(state.transcriptCues, state.transcriptSearchQuery)
-        return TranscriptParser.toPlainText(filtered, state.showTranscriptTimestamps)
     }
 
     fun saveTranscriptTxt() {
@@ -698,10 +833,12 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                     context = appContext,
                     desiredFileName = fileName,
                     mimeType = "text/plain",
-                    textContent = content
+                    textContent = content,
+                    customTreeUri = state.customDownloadTreeUri,
+                    customFolderLabel = state.downloadFolderLabel
                 )
                 recordSavedDownload(meta, SavedFormat.TEXT, "TXT", published)
-                postMessage("Saved TXT to Downloads/Prism")
+                postMessage("Saved TXT to ${state.downloadFolderLabel}")
             }.onFailure {
                 postMessage("Couldn't save TXT file")
             }
@@ -721,13 +858,31 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                     context = appContext,
                     desiredFileName = fileName,
                     mimeType = "application/x-subrip",
-                    textContent = srtContent
+                    textContent = srtContent,
+                    customTreeUri = state.customDownloadTreeUri,
+                    customFolderLabel = state.downloadFolderLabel
                 )
                 recordSavedDownload(meta, SavedFormat.TEXT, "SRT", published)
-                postMessage("Saved SRT to Downloads/Prism")
+                postMessage("Saved SRT to ${state.downloadFolderLabel}")
             }.onFailure {
                 postMessage("Couldn't save SRT file")
             }
+        }
+    }
+
+    // SAF Download Folder settings
+    fun setCustomDownloadFolder(treeUri: Uri) {
+        val label = MediaStorageHelper.formatTreeUriLabel(treeUri)
+        viewModelScope.launch {
+            preferences.setCustomDownloadFolder(treeUri.toString(), label)
+            postMessage("Saving downloads to $label")
+        }
+    }
+
+    fun resetDownloadFolder() {
+        viewModelScope.launch {
+            preferences.setCustomDownloadFolder(null, null)
+            postMessage("Reset to /Downloads/Prism")
         }
     }
 
@@ -787,13 +942,13 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             if (count > 0) {
-                postMessage("Session connected locally")
+                postMessage("Session connected")
                 val pendingUrl = PlatformDetector.extractFirstUrl(_uiState.value.urlInput)
-                if (pendingUrl != null && _uiState.value.metadata == null) {
+                if (pendingUrl != null && (_uiState.value.metadata == null || _uiState.value.metadata?.isPreviewOnly == true)) {
                     fetchMetadataForCurrentUrl(pendingUrl)
                 }
             } else {
-                postMessage("No active cookies found yet")
+                postMessage("Sign in first to connect a session")
             }
         }
     }
@@ -804,13 +959,7 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(hasSavedCookies = false)
             }
-            postMessage("Cleared local session cookies")
-        }
-    }
-
-    fun setUseSessionCookies(enabled: Boolean) {
-        viewModelScope.launch {
-            preferences.setUseSessionCookies(enabled)
+            postMessage("Session cleared")
         }
     }
 
@@ -818,13 +967,6 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
     fun setAutoExtractOnPaste(enabled: Boolean) {
         viewModelScope.launch {
             preferences.setAutoExtractOnPaste(enabled)
-        }
-    }
-
-    fun saveTranscriptAiSettings(provider: TranscriptAiProvider, apiKey: String) {
-        viewModelScope.launch {
-            preferences.setTranscriptAiConfig(provider, apiKey)
-            postMessage(if (apiKey.isBlank()) "Transcript AI key cleared" else "Saved Transcript AI key locally")
         }
     }
 

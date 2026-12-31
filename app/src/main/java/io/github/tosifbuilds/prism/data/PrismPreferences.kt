@@ -9,7 +9,6 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import io.github.tosifbuilds.prism.model.SavedFormat
 import io.github.tosifbuilds.prism.model.SavedItem
-import io.github.tosifbuilds.prism.model.TranscriptAiProvider
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
@@ -21,8 +20,8 @@ data class StoredSettings(
     val isDarkTheme: Boolean = true,
     val autoExtractOnPaste: Boolean = true,
     val useSessionCookies: Boolean = true,
-    val transcriptAiProvider: TranscriptAiProvider = TranscriptAiProvider.GROQ,
-    val transcriptAiApiKey: String = "",
+    val customDownloadTreeUri: String? = null,
+    val customDownloadFolderLabel: String = "/Downloads/Prism",
     val savedItems: List<SavedItem> = emptyList()
 )
 
@@ -31,16 +30,17 @@ class PrismPreferences(private val context: Context) {
     private val appContext = context.applicationContext
 
     val settingsFlow: Flow<StoredSettings> = appContext.prismDataStore.data.map { prefs ->
-        val providerName = prefs[KEY_AI_PROVIDER] ?: TranscriptAiProvider.GROQ.name
-        val provider = runCatching { TranscriptAiProvider.valueOf(providerName) }
-            .getOrDefault(TranscriptAiProvider.GROQ)
+        val customUri = prefs[KEY_CUSTOM_DOWNLOAD_URI]?.takeIf { it.isNotBlank() }
+        val customLabel = prefs[KEY_CUSTOM_DOWNLOAD_LABEL]
+            ?.takeIf { it.isNotBlank() && customUri != null }
+            ?: "/Downloads/Prism"
 
         StoredSettings(
             isDarkTheme = prefs[KEY_DARK_THEME] ?: true,
             autoExtractOnPaste = prefs[KEY_AUTO_EXTRACT] ?: true,
             useSessionCookies = prefs[KEY_USE_COOKIES] ?: true,
-            transcriptAiProvider = provider,
-            transcriptAiApiKey = prefs[KEY_AI_API_KEY].orEmpty(),
+            customDownloadTreeUri = customUri,
+            customDownloadFolderLabel = customLabel,
             savedItems = deserializeSavedItems(prefs[KEY_SAVED_ITEMS_JSON].orEmpty())
         )
     }
@@ -57,10 +57,15 @@ class PrismPreferences(private val context: Context) {
         appContext.prismDataStore.edit { it[KEY_USE_COOKIES] = enabled }
     }
 
-    suspend fun setTranscriptAiConfig(provider: TranscriptAiProvider, apiKey: String) {
+    suspend fun setCustomDownloadFolder(treeUri: String?, displayLabel: String?) {
         appContext.prismDataStore.edit { prefs ->
-            prefs[KEY_AI_PROVIDER] = provider.name
-            prefs[KEY_AI_API_KEY] = apiKey.trim()
+            if (treeUri.isNullOrBlank()) {
+                prefs.remove(KEY_CUSTOM_DOWNLOAD_URI)
+                prefs.remove(KEY_CUSTOM_DOWNLOAD_LABEL)
+            } else {
+                prefs[KEY_CUSTOM_DOWNLOAD_URI] = treeUri
+                prefs[KEY_CUSTOM_DOWNLOAD_LABEL] = displayLabel?.takeIf { it.isNotBlank() } ?: "/Downloads/Prism"
+            }
         }
     }
 
@@ -141,8 +146,8 @@ class PrismPreferences(private val context: Context) {
         private val KEY_DARK_THEME = booleanPreferencesKey("dark_theme")
         private val KEY_AUTO_EXTRACT = booleanPreferencesKey("auto_extract_on_paste")
         private val KEY_USE_COOKIES = booleanPreferencesKey("use_session_cookies")
-        private val KEY_AI_PROVIDER = stringPreferencesKey("transcript_ai_provider")
-        private val KEY_AI_API_KEY = stringPreferencesKey("transcript_ai_api_key")
+        private val KEY_CUSTOM_DOWNLOAD_URI = stringPreferencesKey("custom_download_tree_uri")
+        private val KEY_CUSTOM_DOWNLOAD_LABEL = stringPreferencesKey("custom_download_folder_label")
         private val KEY_SAVED_ITEMS_JSON = stringPreferencesKey("saved_items_json")
     }
 }

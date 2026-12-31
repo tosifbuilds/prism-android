@@ -31,11 +31,6 @@ enum class SavedFormat(val badge: String) {
     COVER("Cover")
 }
 
-enum class TranscriptAiProvider(val label: String, val placeholder: String) {
-    GROQ("Groq Whisper", "gsk_..."),
-    GEMINI("Gemini", "AIza...")
-}
-
 data class PlatformBrand(
     val name: String,
     val primaryColor: Color,
@@ -93,7 +88,6 @@ object PlatformDetector {
         "bluesky" to "Bluesky",
         "bsky" to "Bluesky",
         "mastodon" to "Mastodon",
-        "Kick" to "Kick",
         "kick" to "Kick"
     )
 
@@ -225,7 +219,6 @@ object PlatformDetector {
                 .ifBlank { rawExtractor }
             val lower = base.lowercase(Locale.US)
             friendlySiteNames[lower]?.let { return it }
-            // Split CamelCase cleanly (e.g. SoundCloud, DailyMotion)
             return when (lower) {
                 "soundcloud" -> "SoundCloud"
                 "bilibili", "bilibilibangumi" -> "Bilibili"
@@ -314,7 +307,8 @@ data class MediaMetadata(
     val extractorKey: String?,
     val platformName: String,
     val videoQualities: List<VideoQualityOption>,
-    val audioBitrates: List<AudioBitrateOption>
+    val audioBitrates: List<AudioBitrateOption>,
+    val isPreviewOnly: Boolean = false
 )
 
 data class SavedItem(
@@ -362,7 +356,7 @@ object FormatUtils {
     }
 
     fun formatDuration(seconds: Int): String {
-        if (seconds <= 0) return "Live"
+        if (seconds <= 0) return ""
         val hrs = seconds / 3600
         val mins = (seconds % 3600) / 60
         val secs = seconds % 60
