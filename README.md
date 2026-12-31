@@ -21,14 +21,16 @@
 
 ### Features
 
-- **MP4 Video Extraction** — Save clean video streams directly to device storage with selectable quality.
-- **MP3 Audio Extraction** — Extract crisp audio tracks for offline listening and podcasts.
-- **HD Thumbnails** — Grab full-resolution cover art and thumbnails in one tap.
-- **2-Layer Free Transcripts** — Fetch native captions/subtitles first, with an on-device fallback pipeline—no paid API keys required.
+- **MP4 Video Extraction** — Selectable resolutions (up to 4K/2160p with live size estimates), FFmpeg audio muxing, and a muted video-only toggle for editors.
+- **MP3 Audio Extraction** — Extract `320 kbps`, `192 kbps`, or `128 kbps` MP3s with embedded cover art and track metadata.
+- **HD Covers** — Save full-resolution cover images directly into `Pictures/Prism`.
+- **2-Layer Free Transcripts** — Instant caption extraction with live word search, timestamp toggle (`00:00`), language switcher, 1-tap **Copy**, **`.TXT`**, and **`.SRT`** exports, plus an optional local BYOK AI fallback for clips without captions.
+- **Worldwide 1,000+ Site Auto-Detection** — Platform-adaptive glassmorphic UI and 60fps liquid wave backdrop that morphs automatically to YouTube, Instagram, Stories, Facebook, X, TikTok, Reddit, and thumbnail palettes across 1,000+ sites.
+- **Android System Share Sheet** — Share any link directly from YouTube, Instagram, Chrome, or any app to start fetching immediately.
 
 ### Privacy & FOSS Guarantees
 
-- **100% On-Device Processing** — All extraction and processing happen locally on your Android device.
+- **100% On-Device Processing** — All extraction, muxing, and local cookie storage stay strictly on your Android device.
 - **Zero Trackers & Zero Telemetry** — No analytics, no crash reporters, no ad SDKs, and no background data collection.
 - **Strict F-Droid Compliance** — Zero Google Mobile Services (GMS), Firebase, or proprietary closed-source blobs.
 - **GPL-3.0 Licensed** — Free and open-source software built for transparency and reproducibility.
@@ -37,11 +39,9 @@
 
 ## Screenshots
 
-> _Screenshots coming soon as Phase 2 extraction workflows land._
-
-| Launch & Link Input | Format Split Sheet | Downloads & Transcripts |
+| Prism Workspace | Video / Audio / Text / Cover | Saved & More |
 | :---: | :---: | :---: |
-| _Coming soon_ | _Coming soon_ | _Coming soon_ |
+| _Preview via APK_ | _Preview via APK_ | _Preview via APK_ |
 
 ---
 

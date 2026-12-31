@@ -1,66 +1,58 @@
 package io.github.tosifbuilds.prism.ui.theme
 
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.Color
-
-private val PrismDarkColorScheme = darkColorScheme(
-    primary = ElectricIndigo,
-    onPrimary = Color.White,
-    primaryContainer = Color(0xFF1E2666),
-    onPrimaryContainer = Color(0xFFDCE1FF),
-    secondary = ElectricCyan,
-    onSecondary = DeepObsidian,
-    secondaryContainer = Color(0xFF003642),
-    onSecondaryContainer = Color(0xFFB8F2FF),
-    tertiary = MintSignal,
-    onTertiary = DeepObsidian,
-    tertiaryContainer = Color(0xFF083828),
-    onTertiaryContainer = Color(0xFF9BF7D0),
-    background = DeepObsidian,
-    onBackground = TextPrimaryDark,
-    surface = SlateSurface,
-    onSurface = TextPrimaryDark,
-    surfaceVariant = SlateSurfaceElevated,
-    onSurfaceVariant = TextSecondaryDark,
-    outline = SlateOutline
-)
-
-private val PrismLightColorScheme = lightColorScheme(
-    primary = ElectricIndigo,
-    onPrimary = Color.White,
-    primaryContainer = Color(0xFFE1E5FF),
-    onPrimaryContainer = Color(0xFF0F1866),
-    secondary = Color(0xFF007EA0),
-    onSecondary = Color.White,
-    secondaryContainer = Color(0xFFD6F5FF),
-    onSecondaryContainer = Color(0xFF002633),
-    tertiary = Color(0xFF058A5B),
-    onTertiary = Color.White,
-    tertiaryContainer = Color(0xFFD1FAEA),
-    onTertiaryContainer = Color(0xFF002E1D),
-    background = LightSurface,
-    onBackground = TextPrimaryLight,
-    surface = LightCardSurface,
-    onSurface = TextPrimaryLight,
-    surfaceVariant = Color(0xFFECEFF6),
-    onSurfaceVariant = TextSecondaryLight,
-    outline = LightOutline
-)
 
 @Composable
 fun PrismTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    darkTheme: Boolean = true,
+    primaryAccent: Color = ElectricIndigo,
+    secondaryAccent: Color = ElectricCyan,
     content: @Composable () -> Unit
 ) {
-    val colorScheme = if (darkTheme) PrismDarkColorScheme else PrismLightColorScheme
+    val glassPalette = if (darkTheme) DarkGlassPalette else LightGlassPalette
 
-    MaterialTheme(
-        colorScheme = colorScheme,
-        typography = PrismTypography,
-        content = content
-    )
+    val colorScheme = if (darkTheme) {
+        darkColorScheme(
+            primary = primaryAccent,
+            onPrimary = Color.White,
+            secondary = secondaryAccent,
+            onSecondary = DeepObsidianCanvas,
+            tertiary = MintSignal,
+            background = DeepObsidianCanvas,
+            onBackground = DarkTextPrimary,
+            surface = Color(0xFF131926),
+            onSurface = DarkTextPrimary,
+            surfaceVariant = Color(0xFF1B2434),
+            onSurfaceVariant = DarkTextSecondary,
+            outline = Color(0xFF2D384D)
+        )
+    } else {
+        lightColorScheme(
+            primary = primaryAccent,
+            onPrimary = Color.White,
+            secondary = secondaryAccent,
+            onSecondary = Color.White,
+            tertiary = Color(0xFF059669),
+            background = CleanDaylightCanvas,
+            onBackground = LightTextPrimary,
+            surface = Color.White,
+            onSurface = LightTextPrimary,
+            surfaceVariant = Color(0xFFE3EAF6),
+            onSurfaceVariant = LightTextSecondary,
+            outline = Color(0xFFCBD5E1)
+        )
+    }
+
+    CompositionLocalProvider(LocalPrismGlass provides glassPalette) {
+        MaterialTheme(
+            colorScheme = colorScheme,
+            typography = PrismTypography,
+            content = content
+        )
+    }
 }

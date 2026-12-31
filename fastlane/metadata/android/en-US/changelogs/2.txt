@@ -1,0 +1,6 @@
+Prism v1.0.0-beta:
+- Frosted glassmorphic interface with 60fps fluid liquid wave backdrop in Deep Obsidian Dark and Clean Daylight themes.
+- Platform-adaptive color engine with worldwide 1,000+ site auto-detection and thumbnail palette morphing.
+- Real on-device MP4 video (with muted video-only option), MP3 audio (320/192/128 kbps with cover art), and HD Cover downloads to Downloads/Prism and Pictures/Prism.
+- 2-layer free transcript engine with live word search, timestamp toggle, language switcher, and 1-tap Copy, .TXT, and .SRT exports.
+- Android system Share sheet support, Saved library with Open/Share/Delete, 1-tap engine updates, and optional local session cookie bridge.
