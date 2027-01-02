@@ -12,6 +12,8 @@ import androidx.palette.graphics.Palette
 import coil.ImageLoader
 import coil.request.ImageRequest
 import coil.request.SuccessResult
+import com.fasterxml.jackson.databind.DeserializationFeature
+import com.fasterxml.jackson.databind.ObjectMapper
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLException
 import com.yausername.youtubedl_android.YoutubeDLRequest
@@ -39,6 +41,7 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 data class Layer1TranscriptResult(
@@ -60,14 +63,25 @@ class PrismEngine(private val context: Context) {
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
         .build()
 
     private val imageLoader = ImageLoader.Builder(appContext)
         .okHttpClient(httpClient)
         .build()
 
+    private val objectMapper = ObjectMapper().apply {
+        configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+    }
+
     private val ytdlpSpeedRegex = Regex("""at\s+([0-9.]+\s*[KMGTP]?i?B/s)""", RegexOption.IGNORE_CASE)
     private val aria2SpeedRegex = Regex("""DL:([0-9.]+\s*[KMGTP]?i?B)""", RegexOption.IGNORE_CASE)
+    private val previewKeywordRegex = Regex(
+        """\b(trailer|preview|teaser|promo|sample|bumper|storyboard)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val authAvailabilityValues = setOf("needs_auth", "subscriber_only", "premium_only", "private")
 
     suspend fun fetchMetadata(
         url: String,
@@ -96,33 +110,79 @@ class PrismEngine(private val context: Context) {
             )
         }
 
+        val hasCookies = cookieFile != null && cookieFile.exists() && cookieFile.length() > 0L
+
         val request = YoutubeDLRequest(cleanUrl).apply {
-            addOption("--no-playlist")
-            addOption("--no-check-certificates")
-            addOption("--socket-timeout", "10")
+            applyCommonExtractorOptions(this, cleanUrl, cookieFile)
             addOption("--skip-download")
-            if (isYouTubeUrl(cleanUrl)) {
-                addOption("--extractor-args", "youtube:player_client=android,web")
-            }
-            if (cookieFile != null && cookieFile.exists() && cookieFile.length() > 0L) {
-                addOption("--cookies", cookieFile.absolutePath)
-            }
+            addOption("--dump-single-json")
         }
 
-        val info: VideoInfo = try {
-            YoutubeDL.getInstance().getInfo(request)
+        val rawOut = try {
+            val pid = "meta_${UUID.randomUUID().toString().take(8)}"
+            YoutubeDL.getInstance().execute(request, pid, null).out.orEmpty()
         } catch (e: YoutubeDL.CanceledException) {
             throw CancellationException("Canceled")
         } catch (e: InterruptedException) {
             throw CancellationException("Interrupted")
         } catch (e: Exception) {
-            throw classifyError(cleanUrl, e)
+            val classified = classifyError(cleanUrl, e)
+            if (classified.type == MediaErrorType.DRM_PROTECTED || classified.type == MediaErrorType.AUTH_REQUIRED) {
+                throw classified
+            }
+            // Lightweight OkHttp fallback for niche sites, Pinterest, Threads, or IG carousels
+            val fallback = WebMediaFallbackExtractor.extract(cleanUrl, httpClient)
+            if (fallback != null) return@withContext fallback
+            throw classified
         }
 
-        val brand = PlatformDetector.detect(cleanUrl, info.extractorKey ?: info.extractor)
+        val rootJson = extractJsonObject(rawOut) ?: run {
+            val fallback = WebMediaFallbackExtractor.extract(cleanUrl, httpClient)
+            if (fallback != null) return@withContext fallback
+            throw PrismMediaException(
+                MediaErrorType.GENERAL,
+                "Couldn't read media details from this link."
+            )
+        }
+
+        // Zero-trailer bug fix: when multiple media entries exist, select the longest non-trailer main video
+        val mainJson = selectMainEntryJson(rootJson)
+        val info: VideoInfo = runCatching {
+            objectMapper.readValue(mainJson.toString(), VideoInfo::class.java)
+        }.getOrElse { err ->
+            val fallback = WebMediaFallbackExtractor.extract(cleanUrl, httpClient)
+            if (fallback != null) return@withContext fallback
+            throw classifyError(cleanUrl, err)
+        }
+
+        val resolvedUrl = mainJson.optString("webpage_url").trim()
+            .takeIf { it.startsWith("http://") || it.startsWith("https://") }
+            ?: cleanUrl
+
+        val brand = PlatformDetector.detect(resolvedUrl, info.extractorKey ?: info.extractor)
         val title = info.title?.trim()?.takeIf { it.isNotEmpty() }
             ?: info.fulltitle?.trim()?.takeIf { it.isNotEmpty() }
             ?: "${brand.name} Media"
+
+        // Smart auth check: never silently serve a 15–30s gated preview/trailer when auth is required
+        val availability = mainJson.optString("availability").trim().lowercase(Locale.US)
+        val rawFormats = info.formats.orEmpty()
+        val videoFormats = rawFormats.filter { fmt ->
+            fmt.vcodec != "none" && (fmt.height > 0 || fmt.ext in listOf("mp4", "webm", "mkv", "mov"))
+        }
+        val onlyPreviewFormats = videoFormats.isNotEmpty() && videoFormats.all { isPreviewOrTrailerFormat(it) }
+        val isShortGatedPreview = (availability in authAvailabilityValues && !hasCookies) ||
+            (onlyPreviewFormats && !hasCookies) ||
+            (info.duration in 1..45 && previewKeywordRegex.containsMatchIn(title) &&
+                availability.isNotEmpty() && availability != "public" && !hasCookies)
+
+        if (isShortGatedPreview && !hasCookies) {
+            throw PrismMediaException(
+                MediaErrorType.AUTH_REQUIRED,
+                "Full video requires sign-in (only a short preview was public). Connect your session below."
+            )
+        }
+
         val uploader = info.uploader?.trim()?.takeIf { it.isNotEmpty() }
             ?: info.uploaderId?.trim()?.takeIf { it.isNotEmpty() }
             ?: brand.name
@@ -132,7 +192,7 @@ class PrismEngine(private val context: Context) {
         val audioBitrates = buildAudioBitrates(info.duration)
 
         MediaMetadata(
-            url = cleanUrl,
+            url = resolvedUrl,
             title = title,
             uploader = uploader,
             durationSeconds = info.duration,
@@ -161,6 +221,19 @@ class PrismEngine(private val context: Context) {
         processId: String,
         onProgress: (DownloadProgressSnapshot) -> Unit
     ): PublishedMediaFile = withContext(Dispatchers.IO) {
+        if (WebMediaFallbackExtractor.hasDirectStream(url)) {
+            return@withContext WebMediaFallbackExtractor.downloadDirectVideo(
+                context = appContext,
+                pageUrl = url,
+                titleHint = titleHint,
+                httpClient = httpClient,
+                customTreeUri = customTreeUri,
+                customFolderLabel = customFolderLabel,
+                processId = processId,
+                onProgress = onProgress
+            )
+        }
+
         PrismApplication.instance.awaitEngineReady().getOrThrow()
 
         val stagingDir = File(appContext.externalCacheDir ?: appContext.cacheDir, "dl_video/$processId").apply {
@@ -170,33 +243,31 @@ class PrismEngine(private val context: Context) {
 
         try {
             val request = YoutubeDLRequest(url).apply {
-                addOption("--no-playlist")
-                addOption("--no-check-certificates")
-                addOption("--socket-timeout", "10")
+                applyCommonExtractorOptions(this, url, cookieFile)
                 addOption("--newline")
-                if (isYouTubeUrl(url)) {
-                    addOption("--extractor-args", "youtube:player_client=android,web")
-                }
                 applyNetworkAdaptiveSpeedOptions(this)
-
-                if (cookieFile != null && cookieFile.exists() && cookieFile.length() > 0L) {
-                    addOption("--cookies", cookieFile.absolutePath)
-                }
 
                 if (includeAudio) {
                     val formatSelector = if (maxHeight > 0) {
-                        "bestvideo[height<=$maxHeight][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=$maxHeight]+bestaudio/best[height<=$maxHeight][ext=mp4]/best[height<=$maxHeight]/best"
+                        "bestvideo[height<=$maxHeight][format_id!*=?preview][format_id!*=?trailer][ext=mp4]+bestaudio[ext=m4a]/" +
+                            "bestvideo[height<=$maxHeight][format_id!*=?preview][format_id!*=?trailer]+bestaudio/" +
+                            "best[height<=$maxHeight][format_id!*=?preview][format_id!*=?trailer]/" +
+                            "best[height<=$maxHeight]/best"
                     } else {
-                        "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best"
+                        "bestvideo[format_id!*=?preview][format_id!*=?trailer][ext=mp4]+bestaudio[ext=m4a]/" +
+                            "bestvideo[format_id!*=?preview][format_id!*=?trailer]+bestaudio/" +
+                            "best[format_id!*=?preview][format_id!*=?trailer]/best"
                     }
                     addOption("-f", formatSelector)
                     // Fast stream-copy remuxing without slow video re-encoding
                     addOption("--merge-output-format", "mp4")
                 } else {
                     val mutedSelector = if (maxHeight > 0) {
-                        "bestvideo[height<=$maxHeight][ext=mp4]/bestvideo[height<=$maxHeight]/best[height<=$maxHeight]/best"
+                        "bestvideo[height<=$maxHeight][format_id!*=?preview][format_id!*=?trailer][ext=mp4]/" +
+                            "bestvideo[height<=$maxHeight][format_id!*=?preview][format_id!*=?trailer]/" +
+                            "best[height<=$maxHeight]/best"
                     } else {
-                        "bestvideo[ext=mp4]/bestvideo/best"
+                        "bestvideo[format_id!*=?preview][format_id!*=?trailer][ext=mp4]/bestvideo/best"
                     }
                     addOption("-f", mutedSelector)
                     addOption("--remux-video", "mp4")
@@ -247,7 +318,20 @@ class PrismEngine(private val context: Context) {
         } catch (e: PrismMediaException) {
             throw e
         } catch (e: Exception) {
-            throw classifyError(url, e)
+            val classified = classifyError(url, e)
+            if (classified.type == MediaErrorType.GENERAL && WebMediaFallbackExtractor.extract(url, httpClient) != null) {
+                return@withContext WebMediaFallbackExtractor.downloadDirectVideo(
+                    context = appContext,
+                    pageUrl = url,
+                    titleHint = titleHint,
+                    httpClient = httpClient,
+                    customTreeUri = customTreeUri,
+                    customFolderLabel = customFolderLabel,
+                    processId = processId,
+                    onProgress = onProgress
+                )
+            }
+            throw classified
         } finally {
             runCatching { stagingDir.deleteRecursively() }
         }
@@ -264,6 +348,20 @@ class PrismEngine(private val context: Context) {
         processId: String,
         onProgress: (DownloadProgressSnapshot) -> Unit
     ): PublishedMediaFile = withContext(Dispatchers.IO) {
+        if (WebMediaFallbackExtractor.hasDirectStream(url)) {
+            return@withContext WebMediaFallbackExtractor.downloadDirectAudio(
+                context = appContext,
+                pageUrl = url,
+                bitrateKbps = bitrateKbps,
+                titleHint = titleHint,
+                httpClient = httpClient,
+                customTreeUri = customTreeUri,
+                customFolderLabel = customFolderLabel,
+                processId = processId,
+                onProgress = onProgress
+            )
+        }
+
         PrismApplication.instance.awaitEngineReady().getOrThrow()
 
         val stagingDir = File(appContext.externalCacheDir ?: appContext.cacheDir, "dl_audio/$processId").apply {
@@ -273,18 +371,10 @@ class PrismEngine(private val context: Context) {
 
         try {
             val request = YoutubeDLRequest(url).apply {
-                addOption("--no-playlist")
-                addOption("--no-check-certificates")
-                addOption("--socket-timeout", "10")
+                applyCommonExtractorOptions(this, url, cookieFile)
                 addOption("--newline")
-                if (isYouTubeUrl(url)) {
-                    addOption("--extractor-args", "youtube:player_client=android,web")
-                }
                 applyNetworkAdaptiveSpeedOptions(this)
 
-                if (cookieFile != null && cookieFile.exists() && cookieFile.length() > 0L) {
-                    addOption("--cookies", cookieFile.absolutePath)
-                }
                 addOption("-f", "bestaudio/best")
                 addOption("-x")
                 addOption("--audio-format", "mp3")
@@ -334,7 +424,21 @@ class PrismEngine(private val context: Context) {
         } catch (e: PrismMediaException) {
             throw e
         } catch (e: Exception) {
-            throw classifyError(url, e)
+            val classified = classifyError(url, e)
+            if (classified.type == MediaErrorType.GENERAL && WebMediaFallbackExtractor.extract(url, httpClient) != null) {
+                return@withContext WebMediaFallbackExtractor.downloadDirectAudio(
+                    context = appContext,
+                    pageUrl = url,
+                    bitrateKbps = bitrateKbps,
+                    titleHint = titleHint,
+                    httpClient = httpClient,
+                    customTreeUri = customTreeUri,
+                    customFolderLabel = customFolderLabel,
+                    processId = processId,
+                    onProgress = onProgress
+                )
+            }
+            throw classified
         } finally {
             runCatching { stagingDir.deleteRecursively() }
         }
@@ -346,7 +450,7 @@ class PrismEngine(private val context: Context) {
     ): PublishedMediaFile = withContext(Dispatchers.IO) {
         val request = Request.Builder()
             .url(thumbnailUrl)
-            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/128.0.0.0 Mobile Safari/537.36")
+            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36")
             .build()
 
         val rawBytes = httpClient.newCall(request).execute().use { response ->
@@ -374,6 +478,27 @@ class PrismEngine(private val context: Context) {
         )
     }
 
+    suspend fun resolvePlayableAudioUrl(
+        url: String,
+        cookieFile: File?
+    ): String? = withContext(Dispatchers.IO) {
+        WebMediaFallbackExtractor.getDirectStream(url)?.let { return@withContext it }
+
+        runCatching {
+            PrismApplication.instance.awaitEngineReady().getOrThrow()
+            val req = YoutubeDLRequest(url).apply {
+                applyCommonExtractorOptions(this, url, cookieFile)
+                addOption("-f", "bestaudio[ext=m4a]/bestaudio/best")
+                addOption("-g")
+            }
+            val pid = "play_${UUID.randomUUID().toString().take(8)}"
+            val out = YoutubeDL.getInstance().execute(req, pid, null).out.orEmpty()
+            out.lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.startsWith("https://") || it.startsWith("http://") }
+        }.getOrNull()
+    }
+
     suspend fun fetchLayer1Transcript(
         url: String,
         preferredLanguageCode: String?,
@@ -391,21 +516,13 @@ class PrismEngine(private val context: Context) {
             val targetLangSelector = preferredLanguageCode?.let { "$it,$it.*" } ?: "en.*,en,orig"
 
             val request = YoutubeDLRequest(url).apply {
-                addOption("--no-playlist")
-                addOption("--no-check-certificates")
-                addOption("--socket-timeout", "10")
+                applyCommonExtractorOptions(this, url, cookieFile)
                 addOption("--skip-download")
                 addOption("--write-info-json")
                 addOption("--write-subs")
                 addOption("--write-auto-subs")
                 addOption("--sub-format", "vtt")
                 addOption("--sub-langs", targetLangSelector)
-                if (isYouTubeUrl(url)) {
-                    addOption("--extractor-args", "youtube:player_client=android,web")
-                }
-                if (cookieFile != null && cookieFile.exists() && cookieFile.length() > 0L) {
-                    addOption("--cookies", cookieFile.absolutePath)
-                }
                 addOption("-o", File(stagingDir, "caption").absolutePath)
             }
 
@@ -425,20 +542,12 @@ class PrismEngine(private val context: Context) {
             if (vttFile == null && preferredLanguageCode == null && availableTracks.isNotEmpty()) {
                 val fallbackTrack = availableTracks.first()
                 val secondRequest = YoutubeDLRequest(url).apply {
-                    addOption("--no-playlist")
-                    addOption("--no-check-certificates")
-                    addOption("--socket-timeout", "10")
+                    applyCommonExtractorOptions(this, url, cookieFile)
                     addOption("--skip-download")
                     addOption("--write-subs")
                     addOption("--write-auto-subs")
                     addOption("--sub-format", "vtt")
                     addOption("--sub-langs", fallbackTrack.code)
-                    if (isYouTubeUrl(url)) {
-                        addOption("--extractor-args", "youtube:player_client=android,web")
-                    }
-                    if (cookieFile != null && cookieFile.exists() && cookieFile.length() > 0L) {
-                        addOption("--cookies", cookieFile.absolutePath)
-                    }
                     addOption("-o", File(stagingDir, "caption_fallback").absolutePath)
                 }
                 runCatching {
@@ -473,39 +582,35 @@ class PrismEngine(private val context: Context) {
     }
 
     /**
-     * 100% Free, Zero-API-Key Offline Transcription using open-source Vosk (vosk-model-small-en-in-0.4)
-     * and bundled FFmpeg converting audio to 16kHz mono 16-bit PCM WAV.
+     * 100% Free, Zero-API-Key Multilingual Offline Transcription using Sherpa-ONNX Whisper `base`
+     * int8 (~153 MB, 99+ languages auto-detected) with 30-second live streaming chunks.
      */
-    suspend fun transcribeOfflineWithVosk(
+    suspend fun transcribeOfflineWithWhisper(
         url: String,
         cookieFile: File?,
         processId: String,
-        onStatus: (Float, String) -> Unit
-    ): List<TranscriptCue> = withContext(Dispatchers.IO) {
+        onStatus: (Float, String) -> Unit,
+        onPartialCues: (List<TranscriptCue>, String?) -> Unit
+    ): Pair<List<TranscriptCue>, String?> = withContext(Dispatchers.IO) {
         PrismApplication.instance.awaitEngineReady().getOrThrow()
 
-        // Step 1: Download compact Indian-English/Hinglish model once on demand (~36 MB)
-        val modelDir = VoskOfflineTranscriber.ensureModelDownloaded(appContext, onStatus)
+        // Step 1: Download Whisper base model once on demand (~153 MB)
+        val modelDir = WhisperOfflineTranscriber.ensureModelDownloaded(appContext) { pct, text ->
+            val mapped = (pct * 0.35f).coerceIn(2f, 35f)
+            onStatus(mapped, text)
+        }
 
         // Step 2: Extract audio directly to 16kHz mono 16-bit PCM WAV using bundled FFmpeg
-        val stagingDir = File(appContext.cacheDir, "vosk_audio/$processId").apply {
+        val stagingDir = File(appContext.cacheDir, "whisper_audio/$processId").apply {
             deleteRecursively()
             mkdirs()
         }
 
         try {
-            onStatus(52f, "Extracting audio...")
+            onStatus(36f, "Extracting audio...")
             val request = YoutubeDLRequest(url).apply {
-                addOption("--no-playlist")
-                addOption("--no-check-certificates")
-                addOption("--socket-timeout", "10")
+                applyCommonExtractorOptions(this, url, cookieFile)
                 addOption("--newline")
-                if (isYouTubeUrl(url)) {
-                    addOption("--extractor-args", "youtube:player_client=android,web")
-                }
-                if (cookieFile != null && cookieFile.exists() && cookieFile.length() > 0L) {
-                    addOption("--cookies", cookieFile.absolutePath)
-                }
                 addOption("-f", "bestaudio/best")
                 addOption("-x")
                 addOption("--audio-format", "wav")
@@ -515,8 +620,8 @@ class PrismEngine(private val context: Context) {
 
             YoutubeDL.getInstance().execute(request, processId) { progress, _, _ ->
                 if (progress >= 0f) {
-                    val mapped = 52f + (progress / 100f) * 11f
-                    onStatus(mapped.coerceIn(52f, 63f), "Extracting audio • ${progress.toInt()}%")
+                    val mapped = 36f + (progress / 100f) * 14f
+                    onStatus(mapped.coerceIn(36f, 50f), "Extracting audio • ${progress.toInt()}%")
                 }
             }
 
@@ -527,8 +632,13 @@ class PrismEngine(private val context: Context) {
                     "Couldn't prepare audio track for offline transcription."
                 )
 
-            // Step 3: Run Vosk offline recognition locally on-device
-            VoskOfflineTranscriber.transcribeWavFile(wavFile, modelDir, onStatus)
+            // Step 3: Stream 30s chunks through Whisper base offline recognizer
+            WhisperOfflineTranscriber.transcribeWavStreaming(
+                wavFile = wavFile,
+                modelDir = modelDir,
+                onProgress = onStatus,
+                onChunkCues = onPartialCues
+            )
         } catch (e: YoutubeDL.CanceledException) {
             throw CancellationException("Canceled")
         } catch (e: InterruptedException) {
@@ -538,9 +648,10 @@ class PrismEngine(private val context: Context) {
         }
     }
 
-    fun isOfflineModelReady(): Boolean = VoskOfflineTranscriber.isModelDownloaded(appContext)
+    fun isOfflineModelReady(): Boolean = WhisperOfflineTranscriber.isModelDownloaded(appContext)
 
     fun cancelProcess(processId: String): Boolean {
+        WebMediaFallbackExtractor.cancelCall(processId)
         val mainStopped = runCatching {
             YoutubeDL.getInstance().destroyProcessById(processId)
         }.getOrDefault(false)
@@ -557,23 +668,23 @@ class PrismEngine(private val context: Context) {
         try {
             val status = YoutubeDL.getInstance().updateYoutubeDL(
                 appContext,
-                YoutubeDL.UpdateChannel.STABLE
+                YoutubeDL.UpdateChannel.NIGHTLY
             )
             val ver = YoutubeDL.getInstance().version(appContext).orEmpty()
             when (status) {
                 YoutubeDL.UpdateStatus.DONE -> true to if (ver.isNotBlank()) {
-                    "Updated to latest engine ($ver)"
+                    "Updated to Nightly ($ver)"
                 } else {
-                    "Updated to latest engine"
+                    "Updated to latest Nightly engine"
                 }
                 YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> true to if (ver.isNotBlank()) {
-                    "Engine is up to date ($ver)"
+                    "Nightly engine is up to date ($ver)"
                 } else {
                     "Engine is already up to date"
                 }
                 null -> false to "Couldn't check for engine updates right now."
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             false to "Update check failed. Check your connection and try again."
         }
     }
@@ -620,16 +731,72 @@ class PrismEngine(private val context: Context) {
         }.getOrNull()
     }
 
+    private fun applyCommonExtractorOptions(
+        request: YoutubeDLRequest,
+        url: String,
+        cookieFile: File?
+    ) {
+        request.addOption("--no-playlist")
+        request.addOption("--no-check-certificates")
+        request.addOption("--socket-timeout", "12")
+        request.addOption("--extractor-retries", "3")
+        request.addOption("--fragment-retries", "5")
+        request.addOption("--http-chunk-size", "10M")
+        if (isYouTubeUrl(url)) {
+            request.addOption("--extractor-args", "youtube:player_client=android_vr,tv_embedded,web")
+        }
+        if (cookieFile != null && cookieFile.exists() && cookieFile.length() > 0L) {
+            request.addOption("--cookies", cookieFile.absolutePath)
+        }
+    }
+
     private fun applyNetworkAdaptiveSpeedOptions(request: YoutubeDLRequest) {
         val isUnmetered = isUnmeteredFastNetwork()
-        val concurrency = if (isUnmetered) 8 else 4
-        request.addOption("-N", concurrency.toString())
+        val fragConcurrency = if (isUnmetered) 8 else 4
+        val ariaConnections = if (isUnmetered) 16 else 8
+        request.addOption("-N", fragConcurrency.toString())
 
         val aria2Binary = File(appContext.applicationInfo.nativeLibraryDir, "libaria2c.so")
         if (aria2Binary.exists()) {
             request.addOption("--downloader", "libaria2c.so")
-            request.addOption("--downloader-args", "aria2c:-x $concurrency -s $concurrency -k 1M")
+            request.addOption(
+                "--downloader-args",
+                "aria2c:-x $ariaConnections -s $ariaConnections -k 1M --file-allocation=none"
+            )
         }
+    }
+
+    private fun extractJsonObject(rawOut: String): JSONObject? {
+        val trimmed = rawOut.trim()
+        val start = trimmed.indexOf('{')
+        val end = trimmed.lastIndexOf('}')
+        if (start < 0 || end <= start) return null
+        return runCatching { JSONObject(trimmed.substring(start, end + 1)) }.getOrNull()
+    }
+
+    private fun selectMainEntryJson(root: JSONObject): JSONObject {
+        val entries = root.optJSONArray("entries") ?: return root
+        if (entries.length() == 0) return root
+
+        val candidates = mutableListOf<JSONObject>()
+        for (i in 0 until entries.length()) {
+            entries.optJSONObject(i)?.let { candidates.add(it) }
+        }
+        if (candidates.isEmpty()) return root
+
+        val nonTrailers = candidates.filterNot { entry ->
+            val blob = "${entry.optString("id")} ${entry.optString("title")} ${entry.optString("webpage_url")}"
+            previewKeywordRegex.containsMatchIn(blob)
+        }
+        val pool = if (nonTrailers.isNotEmpty()) nonTrailers else candidates
+        return pool.maxByOrNull { it.optDouble("duration", 0.0) } ?: root
+    }
+
+    private fun isPreviewOrTrailerFormat(fmt: VideoFormat): Boolean {
+        val ext = fmt.ext.orEmpty().lowercase(Locale.US)
+        if (ext == "mhtml") return true
+        val blob = "${fmt.formatId.orEmpty()} ${fmt.formatNote.orEmpty()} ${fmt.url.orEmpty()}"
+        return previewKeywordRegex.containsMatchIn(blob)
     }
 
     private fun isUnmeteredFastNetwork(): Boolean {
@@ -720,7 +887,7 @@ class PrismEngine(private val context: Context) {
 
         val videoFormats = formats.filter { fmt ->
             val hasVideo = fmt.vcodec != "none" && (fmt.height > 0 || fmt.ext in listOf("mp4", "webm", "mkv", "mov"))
-            hasVideo && fmt.height > 0
+            hasVideo && fmt.height > 0 && !isPreviewOrTrailerFormat(fmt)
         }
 
         val grouped = videoFormats

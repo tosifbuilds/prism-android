@@ -30,7 +30,6 @@ import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.SystemUpdateAlt
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -50,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import io.github.tosifbuilds.prism.BuildConfig
 import io.github.tosifbuilds.prism.ui.PrismUiState
 import io.github.tosifbuilds.prism.ui.components.GlassCard
+import io.github.tosifbuilds.prism.ui.components.PrismLoadingIndicator
 import io.github.tosifbuilds.prism.ui.theme.LocalPrismGlass
 import io.github.tosifbuilds.prism.ui.theme.MintSignal
 
@@ -115,8 +115,8 @@ fun MoreScreen(
                             color = glass.textPrimary
                         )
                         Text(
-                            text = uiState.engineVersion?.let { "Installed: $it" }
-                                ?: "Keep site support fresh with 1-tap updates",
+                            text = uiState.engineVersion?.let { "Installed: $it • Nightly" }
+                                ?: "Keep site support fresh with nightly updates",
                             style = MaterialTheme.typography.bodyMedium,
                             color = glass.textSecondary
                         )
@@ -134,10 +134,9 @@ fun MoreScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     if (uiState.isUpdatingEngine) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp,
-                            color = Color.White
+                        PrismLoadingIndicator(
+                            color = Color.White,
+                            modifier = Modifier.size(20.dp)
                         )
                         Spacer(modifier = Modifier.width(10.dp))
                         Text("Checking for updates...")

@@ -12,8 +12,8 @@ android {
         applicationId = "io.github.tosifbuilds.prism"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.1.0"
+        versionCode = 5
+        versionName = "1.2.0"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -94,8 +94,10 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.coil.compose)
 
-    implementation(libs.vosk.android)
+    implementation(libs.sherpa.onnx)
+    implementation(libs.androidx.media3.exoplayer)
     implementation(libs.youtubedl.library)
+    implementation(libs.jackson.databind)
     implementation(libs.youtubedl.ffmpeg)
     implementation(libs.youtubedl.aria2c)
 

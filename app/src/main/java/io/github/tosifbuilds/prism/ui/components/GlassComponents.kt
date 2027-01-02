@@ -38,9 +38,11 @@ import androidx.compose.material.icons.outlined.FolderSpecial
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FloatingToolbarDefaults
+import androidx.compose.material3.HorizontalFloatingToolbar
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -138,6 +140,7 @@ fun GlassCard(
     }
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun FloatingGlassBottomBar(
     activeTab: MainTab,
@@ -162,7 +165,8 @@ fun FloatingGlassBottomBar(
             .padding(horizontal = 20.dp, vertical = 12.dp),
         contentAlignment = Alignment.Center
     ) {
-        Row(
+        HorizontalFloatingToolbar(
+            expanded = true,
             modifier = Modifier
                 .fillMaxWidth()
                 .shadow(
@@ -189,10 +193,11 @@ fun FloatingGlassBottomBar(
                         )
                     ),
                     shape = barShape
-                )
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically
+                ),
+            colors = FloatingToolbarDefaults.vibrantFloatingToolbarColors(
+                toolbarContainerColor = Color.Transparent
+            ),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
         ) {
             NavTabPill(
                 icon = Icons.Outlined.AutoAwesome,
@@ -476,9 +481,13 @@ fun CookieWebViewDialog(
                 }
 
                 if (isLoadingPage) {
-                    LinearProgressIndicator(
-                        modifier = Modifier.fillMaxWidth(),
-                        color = primaryAccent
+                    PrismWavyProgressIndicator(
+                        progress = null,
+                        color = primaryAccent,
+                        trackColor = glass.subtleDivider,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp)
                     )
                 }
 

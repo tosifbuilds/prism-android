@@ -31,6 +31,9 @@ import io.github.tosifbuilds.prism.model.SavedItem
 import io.github.tosifbuilds.prism.model.SubtitleTrack
 import io.github.tosifbuilds.prism.model.TranscriptCue
 import io.github.tosifbuilds.prism.model.VideoQualityOption
+import io.github.tosifbuilds.prism.service.DownloadServiceController
+import io.github.tosifbuilds.prism.service.DownloadTaskSpec
+import io.github.tosifbuilds.prism.service.TransferTerminalEvent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -45,6 +48,12 @@ import java.util.UUID
 data class LinkCardState(
     val id: String = UUID.randomUUID().toString(),
     val urlInput: String = "",
+    val isLocalFile: Boolean = false,
+    val localUri: String? = null,
+    val audioPreviewUri: String? = null,
+    val isResolvingAudioPreview: Boolean = false,
+    val detectedLanguageLabel: String? = null,
+
     val platformBrand: PlatformBrand = PlatformBrand.DefaultPrism,
     val customPaletteColors: Pair<Color, Color>? = null,
 
@@ -78,6 +87,12 @@ data class LinkCardState(
     val noEmbeddedCaptions: Boolean = false,
     val transcriptError: String? = null
 ) {
+    val availableTabs: List<MediaTab>
+        get() = if (isLocalFile) listOf(MediaTab.AUDIO, MediaTab.TEXT) else MediaTab.entries
+
+    val isBlankIdle: Boolean
+        get() = !isLocalFile && urlInput.isBlank() && metadata == null && !isFetchingMetadata && errorMessage == null
+
     val primaryAccent: Color
         get() = customPaletteColors?.first ?: platformBrand.primaryColor
 
@@ -91,20 +106,8 @@ data class LinkCardState(
         get() = downloadState == CardDownloadState.QUEUED
 
     val shouldShowCookieBar: Boolean
-        get() = errorNeedsCookie || platformBrand.isStoryOrPrivateHint
+        get() = !isLocalFile && (errorNeedsCookie || platformBrand.isStoryOrPrivateHint)
 }
-
-data class LocalTranscriptState(
-    val isVisible: Boolean = false,
-    val fileName: String = "",
-    val isProcessing: Boolean = false,
-    val progress: Float = 0f,
-    val statusText: String = "",
-    val cues: List<TranscriptCue> = emptyList(),
-    val searchQuery: String = "",
-    val showTimestamps: Boolean = true,
-    val errorMessage: String? = null
-)
 
 data class LightboxCoverData(
     val thumbnailUrl: String,
@@ -118,14 +121,12 @@ data class PrismUiState(
     val isDarkTheme: Boolean = true,
     val activeMainTab: MainTab = MainTab.PRISM,
 
-    // Multi-link cards (up to 6 active)
+    // Unified multi-link & local media cards (newest ALWAYS prepended at index 0)
     val cards: List<LinkCardState> = listOf(LinkCardState()),
     val activeCardId: String = "",
+    val scrollToTopNonce: Int = 0,
 
-    // Local Video/Audio -> Offline Transcript
-    val localTranscript: LocalTranscriptState = LocalTranscriptState(),
-
-    // History Drawer (7-day auto-expiry)
+    // History Drawer (7-day auto-expiry + selective swipe/tap delete)
     val historyEntries: List<HistoryEntry> = emptyList(),
 
     // Fullscreen Cover Lightbox
@@ -160,12 +161,13 @@ data class PrismUiState(
 
     val isWaveAccelerated: Boolean
         get() = cards.any { it.isFetchingMetadata || it.isDownloading || it.isLoadingTranscript } ||
-            localTranscript.isProcessing ||
             isUpdatingEngine
 
     val canAddAnotherLink: Boolean
         get() = cards.size < 6 &&
-            PlatformDetector.extractFirstUrl(cards.lastOrNull()?.urlInput.orEmpty()) != null
+            cards.firstOrNull { !it.isLocalFile }?.let {
+                PlatformDetector.extractFirstUrl(it.urlInput) != null
+            } ?: true
 
     val activeDownloadCount: Int
         get() = cards.count { it.downloadState == CardDownloadState.DOWNLOADING }
@@ -173,16 +175,6 @@ data class PrismUiState(
     val queuedDownloadCount: Int
         get() = cards.count { it.downloadState == CardDownloadState.QUEUED }
 }
-
-private data class QueuedDownloadRequest(
-    val cardId: String,
-    val tab: MediaTab,
-    val metadata: MediaMetadata,
-    val videoQuality: VideoQualityOption?,
-    val includeAudio: Boolean,
-    val audioBitrate: AudioBitrateOption?,
-    val embedCover: Boolean
-)
 
 class PrismViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -208,22 +200,15 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
     )
     val uiState: StateFlow<PrismUiState> = _uiState.asStateFlow()
 
-    // Per-card async job trackers
+    // Per-card async job trackers (downloads live inside PrismDownloadService)
     private val fetchJobs = HashMap<String, Job>()
     private val debounceJobs = HashMap<String, Job>()
     private val transcriptJobs = HashMap<String, Job>()
     private val transcriptProcessIds = HashMap<String, String>()
-
-    // Smart Download Queue (max 2 concurrent)
-    private val activeDownloadJobs = HashMap<String, Job>()
-    private val downloadProcessIds = HashMap<String, String>()
-    private val pendingDownloadQueue = ArrayDeque<QueuedDownloadRequest>()
-
-    // Local Media Transcribe job
-    private var localTranscriptJob: Job? = null
+    private val localTranscriptJobIds = HashMap<String, String>()
+    private val audioPreviewJobs = HashMap<String, Job>()
 
     init {
-        // Purge expired 7-day history entries immediately on startup
         viewModelScope.launch {
             preferences.purgeExpiredHistory()
         }
@@ -242,6 +227,86 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                         hasSavedCookies = CookieBridge.hasSavedCookies(appContext),
                         isOfflineModelReady = engine.isOfflineModelReady()
                     )
+                }
+            }
+        }
+
+        // Observe live download progress from PrismDownloadService
+        viewModelScope.launch {
+            DownloadServiceController.progressFlow.collect { progressMap ->
+                _uiState.update { state ->
+                    val updated = state.cards.map { card ->
+                        val p = progressMap[card.id]
+                        if (p != null) {
+                            card.copy(
+                                downloadState = p.state,
+                                downloadProgress = p.progress,
+                                downloadSpeedLabel = p.speedLabel,
+                                downloadStatusText = p.statusText
+                            )
+                        } else {
+                            card
+                        }
+                    }
+                    state.copy(cards = updated)
+                }
+            }
+        }
+
+        // Observe completion / failure / cancel events from PrismDownloadService
+        viewModelScope.launch {
+            DownloadServiceController.eventsFlow.collect { event ->
+                when (event) {
+                    is TransferTerminalEvent.Completed -> {
+                        recordSavedDownload(
+                            meta = event.metadata,
+                            format = event.format,
+                            qualityLabel = event.qualityLabel,
+                            published = event.published
+                        )
+                        updateCard(event.cardId) { card ->
+                            card.copy(
+                                downloadState = CardDownloadState.COMPLETED,
+                                downloadProgress = 100f,
+                                downloadSpeedLabel = "",
+                                downloadStatusText = "Saved",
+                                audioPreviewUri = if (event.format == SavedFormat.MP3 || event.format == SavedFormat.MP4) {
+                                    event.published.contentUri
+                                } else {
+                                    card.audioPreviewUri
+                                }
+                            )
+                        }
+                        val label = when (event.format) {
+                            SavedFormat.MP3 -> "Saved MP3 to ${event.folderLabel}"
+                            else -> "Saved to ${event.folderLabel}"
+                        }
+                        postMessage(label)
+                    }
+
+                    is TransferTerminalEvent.Failed -> {
+                        updateCard(event.cardId) {
+                            it.copy(
+                                downloadState = CardDownloadState.IDLE,
+                                downloadProgress = 0f,
+                                downloadSpeedLabel = "",
+                                downloadStatusText = ""
+                            )
+                        }
+                        postMessage(event.message)
+                    }
+
+                    is TransferTerminalEvent.Canceled -> {
+                        updateCard(event.cardId) {
+                            it.copy(
+                                downloadState = CardDownloadState.IDLE,
+                                downloadProgress = 0f,
+                                downloadSpeedLabel = "",
+                                downloadStatusText = ""
+                            )
+                        }
+                        postMessage("Canceled")
+                    }
                 }
             }
         }
@@ -282,14 +347,21 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Always prepends new link input rows at index 0 (top-stack continuity).
+     */
     fun addAnotherLinkRow() {
         val current = _uiState.value.cards
-        if (current.size >= MAX_ACTIVE_LINKS) return
+        if (current.size >= MAX_ACTIVE_LINKS) {
+            postMessage("Up to $MAX_ACTIVE_LINKS active items at once")
+            return
+        }
         val newCard = LinkCardState(isExpanded = true)
         _uiState.update { state ->
             state.copy(
-                cards = state.cards + newCard,
-                activeCardId = newCard.id
+                cards = listOf(newCard) + state.cards,
+                activeCardId = newCard.id,
+                scrollToTopNonce = state.scrollToTopNonce + 1
             )
         }
     }
@@ -297,20 +369,22 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
     fun removeOrClearCard(cardId: String) {
         fetchJobs.remove(cardId)?.cancel()
         debounceJobs.remove(cardId)?.cancel()
+        audioPreviewJobs.remove(cardId)?.cancel()
         transcriptJobs.remove(cardId)?.cancel()
         transcriptProcessIds.remove(cardId)?.let { engine.cancelProcess(it) }
-        cancelCardDownload(cardId, silent = true)
+        localTranscriptJobIds.remove(cardId)?.let { LocalMediaTranscriber.cancelJob(it) }
+        DownloadServiceController.cancel(appContext, cardId, silent = true)
 
         _uiState.update { state ->
             if (state.cards.size <= 1) {
-                val resetCard = LinkCardState(id = cardId)
+                val resetCard = LinkCardState()
                 state.copy(
                     cards = listOf(resetCard),
                     activeCardId = resetCard.id
                 )
             } else {
                 val remaining = state.cards.filterNot { it.id == cardId }
-                val nextActive = if (state.activeCardId == cardId) remaining.last().id else state.activeCardId
+                val nextActive = if (state.activeCardId == cardId) remaining.first().id else state.activeCardId
                 state.copy(
                     cards = remaining,
                     activeCardId = nextActive
@@ -334,6 +408,8 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                 customPaletteColors = if (urlChanged) null else card.customPaletteColors,
                 errorMessage = if (urlChanged) null else card.errorMessage,
                 errorNeedsCookie = if (urlChanged) false else card.errorNeedsCookie,
+                audioPreviewUri = if (urlChanged) null else card.audioPreviewUri,
+                detectedLanguageLabel = if (urlChanged) null else card.detectedLanguageLabel,
                 isExpanded = true
             )
         }
@@ -378,18 +454,23 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
         loadUrlIntoWorkspace(entry.url)
     }
 
+    /**
+     * Always moves/prepends loaded URLs (share intent, history tap) to index 0 (top).
+     */
     private fun loadUrlIntoWorkspace(url: String) {
         val clean = url.trim()
         if (clean.isBlank()) return
 
-        // If already open in a card, focus & expand it immediately
-        val existing = _uiState.value.cards.firstOrNull { it.urlInput.trim() == clean }
+        val existing = _uiState.value.cards.firstOrNull { !it.isLocalFile && it.urlInput.trim() == clean }
         if (existing != null) {
+            val movedToTop = listOf(existing.copy(isExpanded = true)) +
+                _uiState.value.cards.filterNot { it.id == existing.id }
             _uiState.update {
                 it.copy(
                     activeMainTab = MainTab.PRISM,
+                    cards = movedToTop,
                     activeCardId = existing.id,
-                    cards = it.cards.map { c -> if (c.id == existing.id) c.copy(isExpanded = true) else c }
+                    scrollToTopNonce = it.scrollToTopNonce + 1
                 )
             }
             if (existing.metadata == null && !existing.isFetchingMetadata) {
@@ -398,53 +479,164 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        // Reuse an empty card if available, otherwise append (up to 6)
-        val blankCard = _uiState.value.cards.firstOrNull { it.urlInput.isBlank() && it.metadata == null }
+        val currentCards = _uiState.value.cards
+        val blankCard = currentCards.firstOrNull { it.isBlankIdle }
         val targetCardId: String
         if (blankCard != null) {
             targetCardId = blankCard.id
-            updateCard(targetCardId) {
+            val updated = blankCard.copy(
+                urlInput = clean,
+                platformBrand = PlatformDetector.detect(clean),
+                customPaletteColors = null,
+                errorMessage = null,
+                errorNeedsCookie = false,
+                isExpanded = true
+            )
+            val reordered = listOf(updated) + currentCards.filterNot { it.id == targetCardId }
+            _uiState.update {
                 it.copy(
-                    urlInput = clean,
-                    platformBrand = PlatformDetector.detect(clean),
-                    customPaletteColors = null,
-                    errorMessage = null,
-                    errorNeedsCookie = false,
-                    isExpanded = true
+                    activeMainTab = MainTab.PRISM,
+                    cards = reordered,
+                    activeCardId = targetCardId,
+                    scrollToTopNonce = it.scrollToTopNonce + 1
                 )
             }
-            _uiState.update { it.copy(activeMainTab = MainTab.PRISM, activeCardId = targetCardId) }
-        } else if (_uiState.value.cards.size < MAX_ACTIVE_LINKS) {
+        } else {
             val newCard = LinkCardState(
                 urlInput = clean,
                 platformBrand = PlatformDetector.detect(clean),
                 isExpanded = true
             )
             targetCardId = newCard.id
+            val droppedLast = if (currentCards.size >= MAX_ACTIVE_LINKS) {
+                val dropped = currentCards.last()
+                DownloadServiceController.cancel(appContext, dropped.id, silent = true)
+                currentCards.dropLast(1)
+            } else {
+                currentCards
+            }
             _uiState.update {
                 it.copy(
                     activeMainTab = MainTab.PRISM,
-                    cards = it.cards + newCard,
-                    activeCardId = targetCardId
+                    cards = listOf(newCard) + droppedLast,
+                    activeCardId = targetCardId,
+                    scrollToTopNonce = it.scrollToTopNonce + 1
                 )
             }
-        } else {
-            // Replace last card if already at max 6 links
-            val last = _uiState.value.cards.last()
-            targetCardId = last.id
-            cancelCardDownload(targetCardId, silent = true)
-            updateCard(targetCardId) {
-                LinkCardState(
-                    id = targetCardId,
-                    urlInput = clean,
-                    platformBrand = PlatformDetector.detect(clean),
-                    isExpanded = true
-                )
-            }
-            _uiState.update { it.copy(activeMainTab = MainTab.PRISM, activeCardId = targetCardId) }
         }
 
         fetchMetadataForCard(targetCardId, clean)
+    }
+
+    /**
+     * Unified Local Video/Audio Card: prepends at index 0, inspects via zero-copy FD,
+     * extracts frame thumbnail & palette, and starts multilingual Whisper transcription.
+     */
+    fun onLocalMediaPicked(uri: Uri) {
+        val uriStr = uri.toString()
+        val existing = _uiState.value.cards.firstOrNull { it.isLocalFile && it.localUri == uriStr }
+        if (existing != null) {
+            _uiState.update { state ->
+                state.copy(
+                    activeMainTab = MainTab.PRISM,
+                    cards = listOf(existing.copy(isExpanded = true)) + state.cards.filterNot { it.id == existing.id },
+                    activeCardId = existing.id,
+                    scrollToTopNonce = state.scrollToTopNonce + 1
+                )
+            }
+            return
+        }
+
+        val initialName = LocalMediaTranscriber.resolveDisplayName(appContext, uri)
+        val localCard = LinkCardState(
+            urlInput = uriStr,
+            isLocalFile = true,
+            localUri = uriStr,
+            audioPreviewUri = uriStr,
+            platformBrand = PlatformBrand(
+                name = "Local File",
+                primaryColor = Color(0xFF3B4BFF),
+                secondaryColor = Color(0xFF00D4FF),
+                isPresetPlatform = false
+            ),
+            isFetchingMetadata = true,
+            selectedMediaTab = MediaTab.TEXT,
+            isExpanded = true,
+            metadata = MediaMetadata(
+                url = uriStr,
+                title = initialName.substringBeforeLast('.').ifBlank { initialName },
+                uploader = "On-device media",
+                durationSeconds = 0,
+                durationText = "",
+                viewCountText = null,
+                thumbnailUrl = null,
+                thumbnailResolutionText = null,
+                extractorKey = "local",
+                platformName = "Local File",
+                videoQualities = emptyList(),
+                audioBitrates = listOf(320, 192, 128).map {
+                    AudioBitrateOption(it, "${it}K", "$it kbps")
+                },
+                isPreviewOnly = true
+            )
+        )
+
+        _uiState.update { state ->
+            val trimmed = state.cards.filterNot { it.isBlankIdle }
+            val capped = if (trimmed.size >= MAX_ACTIVE_LINKS) {
+                val dropped = trimmed.last()
+                DownloadServiceController.cancel(appContext, dropped.id, silent = true)
+                trimmed.dropLast(1)
+            } else {
+                trimmed
+            }
+            state.copy(
+                activeMainTab = MainTab.PRISM,
+                cards = listOf(localCard) + capped,
+                activeCardId = localCard.id,
+                scrollToTopNonce = state.scrollToTopNonce + 1
+            )
+        }
+
+        fetchJobs[localCard.id] = viewModelScope.launch {
+            try {
+                val inspected = LocalMediaTranscriber.inspectLocalMedia(appContext, uri)
+                val defaultAudio = inspected.audioBitrates.firstOrNull { it.kbps == 320 }
+                    ?: inspected.audioBitrates.firstOrNull()
+                updateCard(localCard.id) { card ->
+                    card.copy(
+                        isFetchingMetadata = false,
+                        metadata = inspected,
+                        selectedAudioBitrate = defaultAudio
+                    )
+                }
+
+                if (!inspected.thumbnailUrl.isNullOrBlank()) {
+                    launch {
+                        val palette = engine.extractThumbnailPalette(inspected.thumbnailUrl)
+                        if (palette != null) {
+                            updateCard(localCard.id) { it.copy(customPaletteColors = palette) }
+                        }
+                    }
+                }
+
+                // Auto-start multilingual Whisper offline transcription on the Text tab
+                if (findCard(localCard.id)?.selectedMediaTab == MediaTab.TEXT) {
+                    generateCardOfflineTranscript(localCard.id)
+                }
+            } catch (e: CancellationException) {
+                updateCard(localCard.id) { it.copy(isFetchingMetadata = false) }
+            } catch (e: Exception) {
+                updateCard(localCard.id) {
+                    it.copy(
+                        isFetchingMetadata = false,
+                        errorMessage = e.message ?: "Couldn't inspect the selected file."
+                    )
+                }
+            } finally {
+                fetchJobs.remove(localCard.id)
+            }
+        }
     }
 
     private fun fetchMetadataForCard(cardId: String, targetUrl: String) {
@@ -454,7 +646,6 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
         val normalizedKey = targetUrl.trim()
         val initialBrand = PlatformDetector.detect(normalizedKey)
 
-        // Save pasted/shared link into 7-day auto-expiring history immediately
         viewModelScope.launch {
             preferences.upsertHistoryEntry(
                 HistoryEntry(
@@ -491,6 +682,7 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                     transcriptCues = emptyList(),
                     availableSubtitleTracks = emptyList(),
                     selectedSubtitleCode = null,
+                    detectedLanguageLabel = null,
                     noEmbeddedCaptions = false,
                     transcriptError = null
                 )
@@ -511,7 +703,7 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
             if (!cachedBrand.isPresetPlatform && !cached.thumbnailUrl.isNullOrBlank()) {
                 viewModelScope.launch {
                     val palette = engine.extractThumbnailPalette(cached.thumbnailUrl)
-                    if (palette != null && findCard(cardId)?.metadata?.url == normalizedKey) {
+                    if (palette != null && findCard(cardId)?.metadata?.url == cached.url) {
                         updateCard(cardId) { it.copy(customPaletteColors = palette) }
                     }
                 }
@@ -536,6 +728,7 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                     transcriptCues = emptyList(),
                     availableSubtitleTracks = emptyList(),
                     selectedSubtitleCode = null,
+                    detectedLanguageLabel = null,
                     noEmbeddedCaptions = false,
                     transcriptError = null
                 )
@@ -548,7 +741,7 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                 var applied = false
                 updateCard(cardId) { card ->
                     val current = card.metadata
-                    if (current != null && current.url == normalizedKey && !current.isPreviewOnly) {
+                    if (current != null && !current.isPreviewOnly) {
                         card
                     } else {
                         applied = true
@@ -569,14 +762,14 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     if (!previewBrand.isPresetPlatform && !preview.thumbnailUrl.isNullOrBlank()) {
                         val palette = engine.extractThumbnailPalette(preview.thumbnailUrl)
-                        if (palette != null && findCard(cardId)?.metadata?.url == normalizedKey) {
+                        if (palette != null && findCard(cardId)?.urlInput?.trim() == normalizedKey) {
                             updateCard(cardId) { it.copy(customPaletteColors = palette) }
                         }
                     }
                 }
             }
 
-            // Stage 2: Fast concurrent yt-dlp format resolution
+            // Stage 2: Fast anti-throttle yt-dlp + zero-trailer inspection + fallback extractor
             try {
                 val meta = engine.fetchMetadata(
                     url = normalizedKey,
@@ -588,7 +781,7 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                     metadataCache[normalizedKey] = meta
                 }
 
-                val refinedBrand = PlatformDetector.detect(normalizedKey, meta.extractorKey)
+                val refinedBrand = PlatformDetector.detect(meta.url, meta.extractorKey)
                 val defaultVideo = meta.videoQualities.firstOrNull { it.height == 1080 }
                     ?: meta.videoQualities.firstOrNull { it.height <= 1080 }
                     ?: meta.videoQualities.firstOrNull()
@@ -622,7 +815,7 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                 if (!refinedBrand.isPresetPlatform && !meta.thumbnailUrl.isNullOrBlank()) {
                     launch {
                         val extractedPalette = engine.extractThumbnailPalette(meta.thumbnailUrl)
-                        if (extractedPalette != null && findCard(cardId)?.metadata?.url == normalizedKey) {
+                        if (extractedPalette != null && findCard(cardId)?.metadata?.url == meta.url) {
                             updateCard(cardId) { it.copy(customPaletteColors = extractedPalette) }
                         }
                     }
@@ -631,7 +824,7 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                 if (findCard(cardId)?.selectedMediaTab == MediaTab.TEXT) {
                     loadLayer1Transcript(cardId, preferredLanguage = null)
                 }
-            } catch (e: CancellationException) {
+            } catch (_: CancellationException) {
                 previewJob.cancel()
                 updateCard(cardId) { it.copy(isFetchingMetadata = false) }
             } catch (e: PrismMediaException) {
@@ -643,7 +836,7 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                         errorNeedsCookie = e.type == MediaErrorType.AUTH_REQUIRED
                     )
                 }
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 previewJob.cancel()
                 updateCard(cardId) {
                     it.copy(
@@ -671,7 +864,11 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
             card.transcriptLoadedForUrl != meta.url &&
             !card.isLoadingTranscript
         ) {
-            loadLayer1Transcript(cardId, preferredLanguage = null)
+            if (card.isLocalFile) {
+                generateCardOfflineTranscript(cardId)
+            } else {
+                loadLayer1Transcript(cardId, preferredLanguage = null)
+            }
         }
     }
 
@@ -691,222 +888,79 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
         updateCard(cardId) { it.copy(embedCoverArtInAudio = embed) }
     }
 
-    // Smart Download Queue (up to 2 concurrent downloads)
+    /**
+     * Dispatches downloads & local MP3 conversions to PrismDownloadService (ForegroundService + WakeLock).
+     */
     fun enqueueCardDownload(cardId: String) {
         val card = findCard(cardId) ?: return
         val meta = card.metadata ?: return
         if (card.downloadState == CardDownloadState.DOWNLOADING || card.downloadState == CardDownloadState.QUEUED) return
 
-        when (card.selectedMediaTab) {
-            MediaTab.COVER -> {
+        val stateSnapshot = _uiState.value
+        val spec = when {
+            card.isLocalFile && card.selectedMediaTab == MediaTab.AUDIO -> {
+                val localUri = card.localUri ?: return
+                val bitrate = card.selectedAudioBitrate ?: meta.audioBitrates.firstOrNull()
+                DownloadTaskSpec.LocalMp3(
+                    cardId = cardId,
+                    localUri = localUri,
+                    metadata = meta,
+                    bitrateKbps = bitrate?.kbps ?: 320,
+                    bitrateLabel = bitrate?.label ?: "320 kbps",
+                    customTreeUri = stateSnapshot.customDownloadTreeUri,
+                    folderLabel = stateSnapshot.downloadFolderLabel
+                )
+            }
+
+            card.selectedMediaTab == MediaTab.COVER -> {
                 downloadCoverDirect(cardId, meta)
                 return
             }
-            MediaTab.TEXT -> {
+
+            card.selectedMediaTab == MediaTab.TEXT -> {
                 saveCardTranscriptTxt(cardId)
                 return
             }
-            else -> {
+
+            card.selectedMediaTab == MediaTab.VIDEO -> {
                 if (meta.isPreviewOnly) return
-            }
-        }
-
-        val req = QueuedDownloadRequest(
-            cardId = cardId,
-            tab = card.selectedMediaTab,
-            metadata = meta,
-            videoQuality = card.selectedVideoQuality ?: meta.videoQualities.firstOrNull(),
-            includeAudio = card.includeAudioInVideo,
-            audioBitrate = card.selectedAudioBitrate ?: meta.audioBitrates.firstOrNull(),
-            embedCover = card.embedCoverArtInAudio
-        )
-
-        if (activeDownloadJobs.size < MAX_CONCURRENT_DOWNLOADS) {
-            launchQueuedDownload(req)
-        } else {
-            pendingDownloadQueue.removeAll { it.cardId == cardId }
-            pendingDownloadQueue.addLast(req)
-            updateCard(cardId) {
-                it.copy(
-                    downloadState = CardDownloadState.QUEUED,
-                    downloadProgress = 0f,
-                    downloadSpeedLabel = "",
-                    downloadStatusText = "Queued"
+                val q = card.selectedVideoQuality ?: meta.videoQualities.firstOrNull()
+                DownloadTaskSpec.RemoteVideo(
+                    cardId = cardId,
+                    metadata = meta,
+                    maxHeight = q?.height ?: 1080,
+                    qualityLabel = q?.label ?: "video",
+                    includeAudio = card.includeAudioInVideo,
+                    cookieFile = resolveActiveCookieFile(),
+                    customTreeUri = stateSnapshot.customDownloadTreeUri,
+                    folderLabel = stateSnapshot.downloadFolderLabel
                 )
             }
-            postMessage("Added to queue (${pendingDownloadQueue.size} waiting)")
-        }
-    }
 
-    private fun drainDownloadQueue() {
-        while (activeDownloadJobs.size < MAX_CONCURRENT_DOWNLOADS && pendingDownloadQueue.isNotEmpty()) {
-            val next = pendingDownloadQueue.removeFirst()
-            if (findCard(next.cardId) != null) {
-                launchQueuedDownload(next)
+            else -> {
+                if (meta.isPreviewOnly) return
+                val bitrate = card.selectedAudioBitrate ?: meta.audioBitrates.firstOrNull()
+                DownloadTaskSpec.RemoteAudio(
+                    cardId = cardId,
+                    metadata = meta,
+                    bitrateKbps = bitrate?.kbps ?: 320,
+                    bitrateLabel = bitrate?.label ?: "320 kbps",
+                    embedCover = card.embedCoverArtInAudio,
+                    cookieFile = resolveActiveCookieFile(),
+                    customTreeUri = stateSnapshot.customDownloadTreeUri,
+                    folderLabel = stateSnapshot.downloadFolderLabel
+                )
             }
         }
-    }
 
-    private fun launchQueuedDownload(req: QueuedDownloadRequest) {
-        val stateSnapshot = _uiState.value
-        val customTreeUri = stateSnapshot.customDownloadTreeUri
-        val folderLabel = stateSnapshot.downloadFolderLabel
-        val prefix = if (req.tab == MediaTab.VIDEO) "vid" else "aud"
-        val pid = "${prefix}_${req.cardId.take(4)}_${UUID.randomUUID().toString().take(6)}"
-        downloadProcessIds[req.cardId] = pid
-
-        val initialLabel = if (req.tab == MediaTab.VIDEO) {
-            "Downloading ${req.videoQuality?.label ?: "video"}..."
-        } else {
-            "Extracting ${req.audioBitrate?.label ?: "MP3"}..."
+        val queuedOnly = DownloadServiceController.enqueue(appContext, spec)
+        if (queuedOnly) {
+            postMessage("Added to queue")
         }
-
-        updateCard(req.cardId) {
-            it.copy(
-                downloadState = CardDownloadState.DOWNLOADING,
-                downloadProgress = 2f,
-                downloadSpeedLabel = "",
-                downloadStatusText = initialLabel
-            )
-        }
-
-        val job = viewModelScope.launch {
-            try {
-                if (req.tab == MediaTab.VIDEO) {
-                    val published = engine.downloadVideo(
-                        url = req.metadata.url,
-                        maxHeight = req.videoQuality?.height ?: 1080,
-                        includeAudio = req.includeAudio,
-                        titleHint = req.metadata.title,
-                        cookieFile = resolveActiveCookieFile(),
-                        customTreeUri = customTreeUri,
-                        customFolderLabel = folderLabel,
-                        processId = pid,
-                        onProgress = { snap ->
-                            updateCard(req.cardId) { card ->
-                                val pct = if (snap.percent > 0f) {
-                                    snap.percent.coerceAtLeast(card.downloadProgress.coerceAtMost(98f))
-                                } else {
-                                    card.downloadProgress
-                                }
-                                val speed = snap.speedLabel.ifEmpty { card.downloadSpeedLabel }
-                                val text = if (pct >= 99f) {
-                                    "Finishing MP4..."
-                                } else {
-                                    "Downloading ${req.videoQuality?.label ?: "video"} • ${pct.toInt()}%"
-                                }
-                                card.copy(
-                                    downloadProgress = pct,
-                                    downloadSpeedLabel = speed,
-                                    downloadStatusText = text
-                                )
-                            }
-                        }
-                    )
-                    val label = buildString {
-                        append(req.videoQuality?.label ?: "MP4")
-                        if (!req.includeAudio) append(" • Muted")
-                    }
-                    recordSavedDownload(req.metadata, SavedFormat.MP4, label, published)
-                    postMessage("Saved to $folderLabel")
-                } else {
-                    val published = engine.downloadAudio(
-                        url = req.metadata.url,
-                        bitrateKbps = req.audioBitrate?.kbps ?: 320,
-                        embedCoverArt = req.embedCover,
-                        titleHint = req.metadata.title,
-                        cookieFile = resolveActiveCookieFile(),
-                        customTreeUri = customTreeUri,
-                        customFolderLabel = folderLabel,
-                        processId = pid,
-                        onProgress = { snap ->
-                            updateCard(req.cardId) { card ->
-                                val pct = if (snap.percent > 0f) {
-                                    snap.percent.coerceAtLeast(card.downloadProgress.coerceAtMost(98f))
-                                } else {
-                                    card.downloadProgress
-                                }
-                                val speed = snap.speedLabel.ifEmpty { card.downloadSpeedLabel }
-                                val text = if (pct >= 98f) {
-                                    "Encoding MP3..."
-                                } else {
-                                    "Extracting ${req.audioBitrate?.label ?: "MP3"} • ${pct.toInt()}%"
-                                }
-                                card.copy(
-                                    downloadProgress = pct,
-                                    downloadSpeedLabel = speed,
-                                    downloadStatusText = text
-                                )
-                            }
-                        }
-                    )
-                    recordSavedDownload(
-                        req.metadata,
-                        SavedFormat.MP3,
-                        req.audioBitrate?.label ?: "320 kbps",
-                        published
-                    )
-                    postMessage("Saved MP3 to $folderLabel")
-                }
-
-                updateCard(req.cardId) {
-                    it.copy(
-                        downloadState = CardDownloadState.COMPLETED,
-                        downloadProgress = 100f,
-                        downloadSpeedLabel = "",
-                        downloadStatusText = "Saved"
-                    )
-                }
-            } catch (e: CancellationException) {
-                updateCard(req.cardId) {
-                    it.copy(
-                        downloadState = CardDownloadState.IDLE,
-                        downloadProgress = 0f,
-                        downloadSpeedLabel = "",
-                        downloadStatusText = ""
-                    )
-                }
-            } catch (e: Exception) {
-                updateCard(req.cardId) {
-                    it.copy(
-                        downloadState = CardDownloadState.IDLE,
-                        downloadProgress = 0f,
-                        downloadSpeedLabel = "",
-                        downloadStatusText = ""
-                    )
-                }
-                postMessage(e.message ?: "Download failed")
-            } finally {
-                if (downloadProcessIds[req.cardId] == pid) {
-                    downloadProcessIds.remove(req.cardId)
-                }
-                activeDownloadJobs.remove(req.cardId)
-                drainDownloadQueue()
-            }
-        }
-        activeDownloadJobs[req.cardId] = job
     }
 
     fun cancelCardDownload(cardId: String, silent: Boolean = false) {
-        val removedFromQueue = pendingDownloadQueue.removeAll { it.cardId == cardId }
-        val pid = downloadProcessIds.remove(cardId)
-        if (pid != null) {
-            engine.cancelProcess(pid)
-        }
-        activeDownloadJobs.remove(cardId)?.cancel()
-
-        updateCard(cardId) {
-            it.copy(
-                downloadState = CardDownloadState.IDLE,
-                downloadProgress = 0f,
-                downloadSpeedLabel = "",
-                downloadStatusText = ""
-            )
-        }
-        if (!silent && (removedFromQueue || pid != null)) {
-            postMessage("Canceled")
-        }
-        drainDownloadQueue()
+        DownloadServiceController.cancel(appContext, cardId, silent = silent)
     }
 
     fun downloadCoverDirect(cardId: String?, meta: MediaMetadata) {
@@ -963,6 +1017,33 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // Resolves direct playable stream URL for ExoPlayer voice-synced preview on online transcripts
+    fun requestCardAudioPreview(cardId: String) {
+        val card = findCard(cardId) ?: return
+        if (!card.audioPreviewUri.isNullOrBlank() || card.isResolvingAudioPreview) return
+        val meta = card.metadata ?: return
+        if (card.isLocalFile) {
+            updateCard(cardId) { it.copy(audioPreviewUri = card.localUri) }
+            return
+        }
+
+        audioPreviewJobs.remove(cardId)?.cancel()
+        audioPreviewJobs[cardId] = viewModelScope.launch {
+            updateCard(cardId) { it.copy(isResolvingAudioPreview = true) }
+            val resolved = engine.resolvePlayableAudioUrl(meta.url, resolveActiveCookieFile())
+            updateCard(cardId) {
+                it.copy(
+                    isResolvingAudioPreview = false,
+                    audioPreviewUri = resolved
+                )
+            }
+            if (resolved == null) {
+                postMessage("Couldn't stream audio preview for this link")
+            }
+            audioPreviewJobs.remove(cardId)
+        }
+    }
+
     // Fullscreen Cover Lightbox
     fun openCoverLightbox(meta: MediaMetadata, resolutionLabel: String) {
         val url = meta.thumbnailUrl ?: return
@@ -983,10 +1064,15 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(lightboxCover = null) }
     }
 
-    // Per-card Transcript Engine
+    // Per-card Transcript Engine (Layer 1 yt-dlp captions)
     fun loadLayer1Transcript(cardId: String, preferredLanguage: String? = null) {
         val card = findCard(cardId) ?: return
         val meta = card.metadata ?: return
+        if (card.isLocalFile) {
+            generateCardOfflineTranscript(cardId)
+            return
+        }
+
         val pid = "sub_${cardId.take(4)}_${UUID.randomUUID().toString().take(6)}"
         transcriptProcessIds[cardId] = pid
 
@@ -995,7 +1081,7 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
             updateCard(cardId) {
                 it.copy(
                     isLoadingTranscript = true,
-                    transcriptProgress = 18f,
+                    transcriptProgress = 0f,
                     transcriptStatusText = "Checking built-in captions...",
                     transcriptError = null,
                     noEmbeddedCaptions = false,
@@ -1021,7 +1107,7 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                         transcriptError = null
                     )
                 }
-            } catch (e: CancellationException) {
+            } catch (_: CancellationException) {
                 updateCard(cardId) { it.copy(isLoadingTranscript = false, transcriptProgress = 0f) }
             } catch (e: Exception) {
                 updateCard(cardId) {
@@ -1041,51 +1127,101 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Multilingual Whisper `base` offline transcription (~99+ languages, 30s live streaming chunks)
+     * supporting both local uploaded videos/audio (zero-copy FD) and online captionless clips.
+     */
     fun generateCardOfflineTranscript(cardId: String) {
         val card = findCard(cardId) ?: return
         val meta = card.metadata ?: return
-        val pid = "vosk_${cardId.take(4)}_${UUID.randomUUID().toString().take(6)}"
-        transcriptProcessIds[cardId] = pid
 
         transcriptJobs.remove(cardId)?.cancel()
+        val pid = "whisp_${cardId.take(4)}_${UUID.randomUUID().toString().take(6)}"
+        if (card.isLocalFile) {
+            localTranscriptJobIds[cardId] = pid
+        } else {
+            transcriptProcessIds[cardId] = pid
+        }
+
         transcriptJobs[cardId] = viewModelScope.launch {
             updateCard(cardId) {
                 it.copy(
                     isLoadingTranscript = true,
                     transcriptProgress = 2f,
+                    transcriptCues = emptyList(),
+                    detectedLanguageLabel = null,
                     transcriptStatusText = if (engine.isOfflineModelReady()) {
                         "Extracting audio..."
                     } else {
-                        "Downloading offline speech pack..."
+                        "Downloading Whisper pack..."
                     },
-                    transcriptError = null
+                    transcriptError = null,
+                    noEmbeddedCaptions = false
                 )
             }
             try {
-                val cues = engine.transcribeOfflineWithVosk(
-                    url = meta.url,
-                    cookieFile = resolveActiveCookieFile(),
-                    processId = pid,
-                    onStatus = { pct, label ->
-                        updateCard(cardId) { s ->
-                            s.copy(
-                                transcriptProgress = pct.coerceIn(0f, 100f),
-                                transcriptStatusText = label
-                            )
+                val cuesAndLang: Pair<List<TranscriptCue>, String?> = if (card.isLocalFile) {
+                    val uri = Uri.parse(card.localUri ?: meta.url)
+                    val (_, cues, lang) = LocalMediaTranscriber.transcribeLocalUri(
+                        context = appContext,
+                        uri = uri,
+                        jobId = pid,
+                        durationSeconds = meta.durationSeconds,
+                        onStatus = { pct, label ->
+                            updateCard(cardId) { s ->
+                                s.copy(
+                                    transcriptProgress = pct.coerceIn(0f, 100f),
+                                    transcriptStatusText = label
+                                )
+                            }
+                        },
+                        onPartialCues = { partialCues, lang ->
+                            updateCard(cardId) { s ->
+                                s.copy(
+                                    transcriptCues = partialCues,
+                                    detectedLanguageLabel = lang ?: s.detectedLanguageLabel
+                                )
+                            }
                         }
-                    }
-                )
+                    )
+                    cues to lang
+                } else {
+                    engine.transcribeOfflineWithWhisper(
+                        url = meta.url,
+                        cookieFile = resolveActiveCookieFile(),
+                        processId = pid,
+                        onStatus = { pct, label ->
+                            updateCard(cardId) { s ->
+                                s.copy(
+                                    transcriptProgress = pct.coerceIn(0f, 100f),
+                                    transcriptStatusText = label
+                                )
+                            }
+                        },
+                        onPartialCues = { partialCues, lang ->
+                            updateCard(cardId) { s ->
+                                s.copy(
+                                    transcriptCues = partialCues,
+                                    detectedLanguageLabel = lang ?: s.detectedLanguageLabel
+                                )
+                            }
+                        }
+                    )
+                }
+
+                val (finalCues, finalLang) = cuesAndLang
                 updateCard(cardId) {
                     it.copy(
                         isLoadingTranscript = false,
                         transcriptProgress = 0f,
                         transcriptLoadedForUrl = meta.url,
-                        transcriptCues = cues,
-                        noEmbeddedCaptions = cues.isEmpty(),
-                        transcriptError = if (cues.isEmpty()) "No clear speech detected in this clip." else null
+                        transcriptCues = finalCues,
+                        detectedLanguageLabel = finalLang ?: it.detectedLanguageLabel,
+                        noEmbeddedCaptions = finalCues.isEmpty(),
+                        transcriptError = if (finalCues.isEmpty()) "No clear speech detected in this clip." else null
                     )
                 }
-            } catch (e: CancellationException) {
+            } catch (_: CancellationException) {
                 updateCard(cardId) { it.copy(isLoadingTranscript = false, transcriptProgress = 0f) }
                 postMessage("Canceled")
             } catch (e: Exception) {
@@ -1097,6 +1233,7 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             } finally {
+                if (localTranscriptJobIds[cardId] == pid) localTranscriptJobIds.remove(cardId)
                 if (transcriptProcessIds[cardId] == pid) transcriptProcessIds.remove(cardId)
                 transcriptJobs.remove(cardId)
                 _uiState.update { it.copy(isOfflineModelReady = engine.isOfflineModelReady()) }
@@ -1106,6 +1243,7 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
 
     fun cancelCardTranscript(cardId: String) {
         transcriptProcessIds.remove(cardId)?.let { engine.cancelProcess(it) }
+        localTranscriptJobIds.remove(cardId)?.let { LocalMediaTranscriber.cancelJob(it) }
         transcriptJobs.remove(cardId)?.cancel()
         updateCard(cardId) {
             it.copy(
@@ -1149,137 +1287,6 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
             platformName = meta.platformName,
             thumbnailUrl = meta.thumbnailUrl,
             cues = card.transcriptCues,
-            includeTimestamps = true,
-            asSrt = true
-        )
-    }
-
-    // Local Video/Audio Upload -> Offline Transcript
-    fun startLocalMediaTranscription(uri: Uri) {
-        val jobId = "loc_${UUID.randomUUID().toString().take(8)}"
-        val initialName = LocalMediaTranscriber.resolveDisplayName(appContext, uri)
-
-        localTranscriptJob?.cancel()
-        LocalMediaTranscriber.cancelActiveExtraction()
-
-        localTranscriptJob = viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    localTranscript = LocalTranscriptState(
-                        isVisible = true,
-                        fileName = initialName,
-                        isProcessing = true,
-                        progress = 4f,
-                        statusText = if (engine.isOfflineModelReady()) "Reading selected file..." else "Downloading offline speech pack..."
-                    )
-                )
-            }
-            try {
-                val (resolvedName, cues) = LocalMediaTranscriber.transcribeLocalUri(
-                    context = appContext,
-                    uri = uri,
-                    jobId = jobId,
-                    onStatus = { pct, status ->
-                        _uiState.update { state ->
-                            state.copy(
-                                localTranscript = state.localTranscript.copy(
-                                    progress = pct.coerceIn(0f, 100f),
-                                    statusText = status
-                                )
-                            )
-                        }
-                    }
-                )
-                _uiState.update { state ->
-                    state.copy(
-                        isOfflineModelReady = engine.isOfflineModelReady(),
-                        localTranscript = state.localTranscript.copy(
-                            fileName = resolvedName,
-                            isProcessing = false,
-                            progress = 100f,
-                            statusText = "Transcript ready",
-                            cues = cues,
-                            errorMessage = if (cues.isEmpty()) "No clear speech detected in this file." else null
-                        )
-                    )
-                }
-            } catch (e: CancellationException) {
-                _uiState.update { state ->
-                    state.copy(
-                        localTranscript = state.localTranscript.copy(
-                            isProcessing = false,
-                            progress = 0f,
-                            statusText = "Canceled"
-                        )
-                    )
-                }
-                postMessage("Canceled")
-            } catch (e: Exception) {
-                _uiState.update { state ->
-                    state.copy(
-                        isOfflineModelReady = engine.isOfflineModelReady(),
-                        localTranscript = state.localTranscript.copy(
-                            isProcessing = false,
-                            progress = 0f,
-                            errorMessage = e.message ?: "Couldn't transcribe this file."
-                        )
-                    )
-                }
-            }
-        }
-    }
-
-    fun cancelLocalTranscription() {
-        LocalMediaTranscriber.cancelActiveExtraction()
-        localTranscriptJob?.cancel()
-        _uiState.update {
-            it.copy(localTranscript = LocalTranscriptState(isVisible = false))
-        }
-    }
-
-    fun dismissLocalTranscript() {
-        LocalMediaTranscriber.cancelActiveExtraction()
-        localTranscriptJob?.cancel()
-        _uiState.update {
-            it.copy(localTranscript = LocalTranscriptState(isVisible = false))
-        }
-    }
-
-    fun updateLocalTranscriptSearch(query: String) {
-        _uiState.update {
-            it.copy(localTranscript = it.localTranscript.copy(searchQuery = query))
-        }
-    }
-
-    fun toggleLocalTranscriptTimestamps() {
-        _uiState.update {
-            it.copy(localTranscript = it.localTranscript.copy(showTimestamps = !it.localTranscript.showTimestamps))
-        }
-    }
-
-    fun saveLocalTranscriptTxt() {
-        val local = _uiState.value.localTranscript
-        if (local.cues.isEmpty()) return
-        val stem = local.fileName.substringBeforeLast('.').ifBlank { "Local Transcript" }
-        saveTranscriptFile(
-            title = stem,
-            platformName = "Local File",
-            thumbnailUrl = null,
-            cues = local.cues,
-            includeTimestamps = local.showTimestamps,
-            asSrt = false
-        )
-    }
-
-    fun saveLocalTranscriptSrt() {
-        val local = _uiState.value.localTranscript
-        if (local.cues.isEmpty()) return
-        val stem = local.fileName.substringBeforeLast('.').ifBlank { "Local Transcript" }
-        saveTranscriptFile(
-            title = stem,
-            platformName = "Local File",
-            thumbnailUrl = null,
-            cues = local.cues,
             includeTimestamps = true,
             asSrt = true
         )
@@ -1336,10 +1343,16 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // History Drawer actions (with 7-day purge)
+    // History Drawer actions (with 7-day purge & selective delete)
     fun onHistoryDrawerOpened() {
         viewModelScope.launch {
             preferences.purgeExpiredHistory()
+        }
+    }
+
+    fun deleteHistoryEntry(entry: HistoryEntry) {
+        viewModelScope.launch {
+            preferences.removeHistoryEntry(entry.url)
         }
     }
 
@@ -1424,8 +1437,9 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
             if (count > 0) {
                 postMessage("Session connected")
                 val pendingCard = _uiState.value.cards.firstOrNull {
-                    val u = PlatformDetector.extractFirstUrl(it.urlInput)
-                    u != null && (it.metadata == null || it.metadata.isPreviewOnly)
+                    !it.isLocalFile &&
+                        PlatformDetector.extractFirstUrl(it.urlInput) != null &&
+                        (it.metadata == null || it.metadata.isPreviewOnly)
                 }
                 val pendingUrl = pendingCard?.let { PlatformDetector.extractFirstUrl(it.urlInput) }
                 if (pendingCard != null && pendingUrl != null) {
@@ -1523,7 +1537,6 @@ class PrismViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         const val MAX_ACTIVE_LINKS = 6
-        const val MAX_CONCURRENT_DOWNLOADS = 2
 
         fun filterCues(cues: List<TranscriptCue>, query: String): List<TranscriptCue> {
             val trimmed = query.trim()

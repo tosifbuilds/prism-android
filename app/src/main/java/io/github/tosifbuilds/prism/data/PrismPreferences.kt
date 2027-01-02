@@ -127,6 +127,15 @@ class PrismPreferences(private val context: Context) {
         }
     }
 
+    suspend fun removeHistoryEntry(url: String) {
+        val target = url.trim()
+        appContext.prismDataStore.edit { prefs ->
+            val pruned = deserializeHistory(prefs[KEY_HISTORY_JSON].orEmpty())
+                .filterNot { it.url.trim() == target }
+            prefs[KEY_HISTORY_JSON] = serializeHistory(pruned)
+        }
+    }
+
     suspend fun clearAllHistory() {
         appContext.prismDataStore.edit { prefs ->
             prefs.remove(KEY_HISTORY_JSON)

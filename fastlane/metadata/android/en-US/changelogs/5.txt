@@ -1,0 +1,9 @@
+Prism v1.2.0
+- Seamless endless 120Hz fluid liquid wave backdrop with zero loop jumps.
+- Foreground download service with WakeLock, live speed/progress notification, and Cancel action.
+- Nightly extractor channel, anti-throttle aria2c speed flags, and smart fallback extraction.
+- Fixed trailer-only selection by picking the longest main video and flagging gated links for sign-in.
+- Unified local video/audio cards with zero-copy reading, MP3 conversion, and 99+ language offline Whisper base streaming transcription.
+- Real-time ExoPlayer audio-synced transcript preview with wavy seekbar, active-line auto-scroll, and tap-to-seek.
+- Official Material 3 Expressive wavy progress bars, morphing loading indicator, connected mode buttons, and floating toolbar.
+- Top-stack card ordering (newest always at the top) plus swipe-to-delete and remove buttons in History.

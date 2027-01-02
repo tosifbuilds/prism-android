@@ -42,7 +42,8 @@ import kotlinx.coroutines.launch
 @Composable
 fun PrismApp(
     viewModel: PrismViewModel,
-    onThemeChanged: (Boolean) -> Unit = {}
+    onThemeChanged: (Boolean) -> Unit = {},
+    onEnsureNotificationPermission: () -> Unit = {}
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -68,7 +69,6 @@ fun PrismApp(
     ) {
         val glass = LocalPrismGlass.current
 
-        // Flip direction temporarily so ModalNavigationDrawer slides cleanly from the right edge (next to History icon)
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             ModalNavigationDrawer(
                 drawerState = drawerState,
@@ -83,6 +83,7 @@ fun PrismApp(
                                 scope.launch { drawerState.close() }
                                 viewModel.loadHistoryEntry(entry)
                             },
+                            onDeleteEntry = viewModel::deleteHistoryEntry,
                             onClearAll = viewModel::clearAllHistory,
                             onClose = { scope.launch { drawerState.close() } }
                         )
@@ -121,7 +122,10 @@ fun PrismApp(
                                     onCardToggleIncludeAudio = viewModel::setCardIncludeAudio,
                                     onCardSelectAudioBitrate = viewModel::selectCardAudioBitrate,
                                     onCardToggleEmbedCover = viewModel::setCardEmbedCover,
-                                    onCardDownloadClick = viewModel::enqueueCardDownload,
+                                    onCardDownloadClick = { cardId ->
+                                        onEnsureNotificationPermission()
+                                        viewModel.enqueueCardDownload(cardId)
+                                    },
                                     onCardCancelDownload = { cardId -> viewModel.cancelCardDownload(cardId) },
                                     onOpenCookieConnect = { loginUrl -> viewModel.openCookieConnectDialog(loginUrl) },
                                     onCardSelectSubtitleLanguage = { cardId, code ->
@@ -133,14 +137,9 @@ fun PrismApp(
                                     onCardSaveSrt = viewModel::saveCardTranscriptSrt,
                                     onCardGenerateOfflineTranscript = viewModel::generateCardOfflineTranscript,
                                     onCardCancelTranscript = viewModel::cancelCardTranscript,
+                                    onCardRequestAudioPreview = viewModel::requestCardAudioPreview,
                                     onOpenCoverLightbox = viewModel::openCoverLightbox,
-                                    onLocalMediaPicked = viewModel::startLocalMediaTranscription,
-                                    onCancelLocalTranscript = viewModel::cancelLocalTranscription,
-                                    onDismissLocalTranscript = viewModel::dismissLocalTranscript,
-                                    onLocalTranscriptSearchChanged = viewModel::updateLocalTranscriptSearch,
-                                    onLocalToggleTimestamps = viewModel::toggleLocalTranscriptTimestamps,
-                                    onLocalSaveTxt = viewModel::saveLocalTranscriptTxt,
-                                    onLocalSaveSrt = viewModel::saveLocalTranscriptSrt,
+                                    onLocalMediaPicked = viewModel::onLocalMediaPicked,
                                     onToast = viewModel::postMessage
                                 )
 

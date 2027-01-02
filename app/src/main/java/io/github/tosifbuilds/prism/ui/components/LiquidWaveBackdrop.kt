@@ -1,20 +1,16 @@
 package io.github.tosifbuilds.prism.ui.components
 
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
@@ -27,6 +23,8 @@ import io.github.tosifbuilds.prism.ui.theme.LocalPrismGlass
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
+
+private const val TWO_PI_DOUBLE = 2.0 * PI
 
 @Composable
 fun LiquidWaveBackdrop(
@@ -64,36 +62,22 @@ fun LiquidWaveBackdrop(
         label = "waveAmp"
     )
 
-    // Continuous harmonic breathing via rememberInfiniteTransition
-    val infiniteTransition = rememberInfiniteTransition(label = "liquidWaveTransition")
-    val harmonicBreath by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2.0 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 7200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "harmonicBreath"
-    )
-    val ambientDrift by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 9600, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "ambientDrift"
-    )
+    // Keep speed readable inside LaunchedEffect(Unit) without ever restarting the clock
+    val currentSpeed by rememberUpdatedState(speedMultiplier)
 
-    // Frame-accurate phase accumulator for 60fps speed transitions with zero phase snap
-    var continuousPhase by remember { mutableFloatStateOf(0f) }
+    // Endless monotonic Double accumulators: zero modulo reset jumps, 60Hz/120Hz smooth forever
+    var wavePhase by remember { mutableDoubleStateOf(0.0) }
+    var ambientPhase by remember { mutableDoubleStateOf(0.0) }
+
     LaunchedEffect(Unit) {
         var lastFrameNanos = 0L
         while (true) {
             withFrameNanos { frameTimeNanos ->
                 if (lastFrameNanos != 0L) {
-                    val dtSeconds = ((frameTimeNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
-                    continuousPhase = (continuousPhase + dtSeconds * 1.15f * speedMultiplier) % (200f * PI.toFloat())
+                    val dtSeconds = ((frameTimeNanos - lastFrameNanos) / 1_000_000_000.0)
+                        .coerceIn(0.0, 0.05)
+                    wavePhase += dtSeconds * 1.15 * currentSpeed.toDouble()
+                    ambientPhase += dtSeconds * 0.34
                 }
                 lastFrameNanos = frameTimeNanos
             }
@@ -113,6 +97,7 @@ fun LiquidWaveBackdrop(
         val h = size.height
         if (w <= 0f || h <= 0f) return@Canvas
 
+        val ambientDrift = (0.5 + 0.5 * sin(ambientPhase)).toFloat()
         val glowAlpha = if (glass.isDark) 0.22f else 0.16f
 
         // Ambient upper-right and mid-left liquid aura
@@ -147,7 +132,7 @@ fun LiquidWaveBackdrop(
         val fillAlpha3 = if (glass.isDark) 0.26f else 0.19f
         val crestAlpha = if (glass.isDark) 0.36f else 0.28f
 
-        // Layer 1: Deep back organic sine-cosine wave
+        // Layer 1: Deep back organic sine-cosine wave (wrapped strictly per 2π term)
         buildOrganicWave(
             fillPath = wavePath1,
             crestPath = crestPath1,
@@ -158,8 +143,8 @@ fun LiquidWaveBackdrop(
             amp2 = h * 0.016f * amplitudeBoost,
             freq1 = 1.35f,
             freq2 = 2.6f,
-            phase1 = continuousPhase + harmonicBreath * 0.25f,
-            phase2 = -continuousPhase * 0.7f
+            phase1 = wrapAngle(wavePhase + sin(ambientPhase * 2.1) * 0.35),
+            phase2 = wrapAngle(-wavePhase * 0.7)
         )
         drawPath(
             path = wavePath1,
@@ -196,8 +181,8 @@ fun LiquidWaveBackdrop(
             amp2 = h * 0.018f * amplitudeBoost,
             freq1 = 1.75f,
             freq2 = 3.1f,
-            phase1 = -continuousPhase * 1.15f + 1.4f,
-            phase2 = continuousPhase * 0.85f + harmonicBreath * 0.3f
+            phase1 = wrapAngle(-wavePhase * 1.15 + 1.4),
+            phase2 = wrapAngle(wavePhase * 0.85 + cos(ambientPhase * 1.8) * 0.35)
         )
         drawPath(
             path = wavePath2,
@@ -234,8 +219,8 @@ fun LiquidWaveBackdrop(
             amp2 = h * 0.012f * amplitudeBoost,
             freq1 = 1.2f,
             freq2 = 2.2f,
-            phase1 = continuousPhase * 1.35f + 2.8f,
-            phase2 = -continuousPhase * 0.95f
+            phase1 = wrapAngle(wavePhase * 1.35 + 2.8),
+            phase2 = wrapAngle(-wavePhase * 0.95)
         )
         drawPath(
             path = wavePath3,
@@ -250,6 +235,11 @@ fun LiquidWaveBackdrop(
             )
         )
     }
+}
+
+private fun wrapAngle(radians: Double): Float {
+    val wrapped = radians % TWO_PI_DOUBLE
+    return wrapped.toFloat()
 }
 
 private fun buildOrganicWave(
@@ -269,7 +259,7 @@ private fun buildOrganicWave(
     crestPath?.reset()
 
     val steps = 48
-    val twoPi = (2.0 * PI).toFloat()
+    val twoPi = TWO_PI_DOUBLE.toFloat()
 
     for (step in 0..steps) {
         val fraction = step.toFloat() / steps.toFloat()

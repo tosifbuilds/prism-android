@@ -9,12 +9,12 @@
 -dontwarn java.beans.**
 -dontwarn org.w3c.dom.bootstrap.**
 
-# Keep Vosk offline speech engine and JNA bindings
--keep class org.vosk.** { *; }
--dontwarn org.vosk.**
--keep class com.sun.jna.** { *; }
--keepclassmembers class * extends com.sun.jna.** { public *; }
--dontwarn java.awt.**
+# Keep Sherpa-ONNX Whisper JNI classes
+-keep class com.k2fsa.sherpa.onnx.** { *; }
+-dontwarn com.k2fsa.sherpa.onnx.**
+
+# Media3 ExoPlayer rules
+-dontwarn androidx.media3.**
 
 # OkHttp / Okio optional platform warnings
 -dontwarn okhttp3.**

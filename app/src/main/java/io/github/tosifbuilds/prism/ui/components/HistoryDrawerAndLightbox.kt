@@ -27,15 +27,20 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -70,6 +75,7 @@ fun HistoryDrawerSheetContent(
     entries: List<HistoryEntry>,
     primaryAccent: Color,
     onSelectEntry: (HistoryEntry) -> Unit,
+    onDeleteEntry: (HistoryEntry) -> Unit,
     onClearAll: () -> Unit,
     onClose: () -> Unit
 ) {
@@ -162,7 +168,7 @@ fun HistoryDrawerSheetContent(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "${entries.size} recent",
+                        text = "${entries.size} recent • Swipe to remove",
                         style = MaterialTheme.typography.labelMedium,
                         color = glass.textSecondary
                     )
@@ -230,85 +236,132 @@ fun HistoryDrawerSheetContent(
                             PlatformDetector.detect(entry.url, entry.platformName)
                         }
                         val daysLeft = entry.daysRemaining()
+                        val dismissState = rememberSwipeToDismissBoxState(
+                            confirmValueChange = { value ->
+                                if (value != SwipeToDismissBoxValue.Settled) {
+                                    onDeleteEntry(entry)
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        )
 
-                        Surface(
-                            shape = RoundedCornerShape(18.dp),
-                            color = glass.innerFill,
-                            border = BorderStroke(1.dp, glass.subtleDivider),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(18.dp))
-                                .clickable { onSelectEntry(entry) }
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
+                        SwipeToDismissBox(
+                            state = dismissState,
+                            backgroundContent = {
+                                val alignment = when (dismissState.dismissDirection) {
+                                    SwipeToDismissBoxValue.StartToEnd -> Alignment.CenterStart
+                                    else -> Alignment.CenterEnd
+                                }
                                 Box(
                                     modifier = Modifier
-                                        .size(54.dp)
-                                        .clip(RoundedCornerShape(13.dp))
-                                        .background(glass.cardFillBottom),
-                                    contentAlignment = Alignment.Center
+                                        .fillMaxSize()
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .background(Color(0xFFEF4444).copy(alpha = if (glass.isDark) 0.28f else 0.18f))
+                                        .padding(horizontal = 20.dp),
+                                    contentAlignment = alignment
                                 ) {
-                                    if (!entry.thumbnailUrl.isNullOrBlank()) {
-                                        AsyncImage(
-                                            model = entry.thumbnailUrl,
-                                            contentDescription = entry.title,
-                                            contentScale = ContentScale.Crop,
-                                            modifier = Modifier.fillMaxSize()
-                                        )
-                                    } else {
-                                        Icon(
-                                            imageVector = Icons.Outlined.Link,
-                                            contentDescription = null,
-                                            tint = brand.primaryColor,
-                                            modifier = Modifier.size(22.dp)
-                                        )
-                                    }
-                                }
-
-                                Column(
-                                    modifier = Modifier.weight(1f),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Text(
-                                        text = entry.title,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = glass.textPrimary,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
+                                    Icon(
+                                        imageVector = Icons.Outlined.DeleteOutline,
+                                        contentDescription = "Delete",
+                                        tint = Color(0xFFEF4444),
+                                        modifier = Modifier.size(22.dp)
                                     )
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                }
+                            }
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = glass.innerFill,
+                                border = BorderStroke(1.dp, glass.subtleDivider),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .clickable { onSelectEntry(entry) }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(start = 10.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(54.dp)
+                                            .clip(RoundedCornerShape(13.dp))
+                                            .background(glass.cardFillBottom),
+                                        contentAlignment = Alignment.Center
                                     ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(7.dp)
-                                                .clip(CircleShape)
-                                                .background(brand.primaryColor)
-                                        )
-                                        Text(
-                                            text = entry.platformName,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = glass.textSecondary,
-                                            maxLines = 1
-                                        )
-                                        Spacer(modifier = Modifier.width(2.dp))
-                                        Surface(
-                                            shape = CircleShape,
-                                            color = primaryAccent.copy(alpha = if (glass.isDark) 0.18f else 0.12f)
-                                        ) {
-                                            Text(
-                                                text = "${daysLeft}d left",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = primaryAccent,
-                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                        if (!entry.thumbnailUrl.isNullOrBlank()) {
+                                            AsyncImage(
+                                                model = entry.thumbnailUrl,
+                                                contentDescription = entry.title,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Outlined.Link,
+                                                contentDescription = null,
+                                                tint = brand.primaryColor,
+                                                modifier = Modifier.size(22.dp)
                                             )
                                         }
+                                    }
+
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text(
+                                            text = entry.title,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = glass.textPrimary,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(7.dp)
+                                                    .clip(CircleShape)
+                                                    .background(brand.primaryColor)
+                                            )
+                                            Text(
+                                                text = entry.platformName,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = glass.textSecondary,
+                                                maxLines = 1
+                                            )
+                                            Spacer(modifier = Modifier.width(2.dp))
+                                            Surface(
+                                                shape = CircleShape,
+                                                color = primaryAccent.copy(alpha = if (glass.isDark) 0.18f else 0.12f)
+                                            ) {
+                                                Text(
+                                                    text = "${daysLeft}d left",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = primaryAccent,
+                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    IconButton(
+                                        onClick = { onDeleteEntry(entry) },
+                                        modifier = Modifier.size(34.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Close,
+                                            contentDescription = "Remove from history",
+                                            tint = glass.textSecondary,
+                                            modifier = Modifier.size(17.dp)
+                                        )
                                     }
                                 }
                             }
